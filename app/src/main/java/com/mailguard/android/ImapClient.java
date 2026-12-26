@@ -117,7 +117,16 @@ public class ImapClient implements AutoCloseable {
         in = new BufferedInputStream(socket.getInputStream(), 32768);
         out = socket.getOutputStream();
         readLine(); // greeting
-        command("LOGIN " + quote(user) + " " + quote(authCode));
+        try {
+            command("LOGIN " + quote(user) + " " + quote(authCode));
+        } catch (IOException firstErr) {
+            // Yahoo! JAPAN 部分账号要求仅用 ID（@ 前半段）登录，失败时自动回退一次
+            if ("YahooJP".equals(currentProvider) && user != null && user.contains("@")) {
+                command("LOGIN " + quote(user.substring(0, user.indexOf('@'))) + " " + quote(authCode));
+            } else {
+                throw firstErr;
+            }
+        }
         if ("QQ".equals(currentProvider)) {
             try {
                 command("ID (\"name\" \"MailGuard\" \"version\" \"1.0\")");
