@@ -1,0 +1,43 @@
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/8.8/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:javaPreCompileDebug UP-TO-DATE
+> Task :app:checkDebugAarMetadata UP-TO-DATE
+> Task :app:generateDebugResValues UP-TO-DATE
+> Task :app:mapDebugSourceSetPaths UP-TO-DATE
+> Task :app:generateDebugResources UP-TO-DATE
+> Task :app:mergeDebugResources UP-TO-DATE
+> Task :app:packageDebugResources UP-TO-DATE
+> Task :app:parseDebugLocalResources UP-TO-DATE
+> Task :app:createDebugCompatibleScreenManifests UP-TO-DATE
+> Task :app:extractDeepLinksDebug UP-TO-DATE
+> Task :app:processDebugMainManifest UP-TO-DATE
+> Task :app:processDebugManifest UP-TO-DATE
+> Task :app:processDebugManifestForPackage UP-TO-DATE
+> Task :app:processDebugResources UP-TO-DATE
+
+> Task :app:compileDebugJavaWithJavac FAILED
+C:\Users\hong\WorkBuddy\2026-12-26-16-46-19\android\app\src\main\java\com\mailguard\android\Store.java:221: 错误: 未报告的异常错误JSONException; 必须对其进行捕获或声明以便抛出
+            boolean had = lists.getJSONObject("rules").has(norm(sender));
+                                             ^
+C:\Users\hong\WorkBuddy\2026-12-26-16-46-19\android\app\src\main\java\com\mailguard\android\Store.java:222: 错误: 未报告的异常错误JSONException; 必须对其进行捕获或声明以便抛出
+            lists.getJSONObject("rules").remove(norm(sender));
+                               ^
+C:\Users\hong\WorkBuddy\2026-12-26-16-46-19\android\app\src\main\java\com\mailguard\android\Store.java:233: 错误: 未报告的异常错误JSONException; 必须对其进行捕获或声明以便抛出
+        return lists.toString(2);
+                             ^
+3 个错误
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':app:compileDebugJavaWithJavac'.
+> Compilation failed; see the compiler error output for details.
+
+* Try:
+> Run with --info option to get more log output.
+> Run with --scan to get full insights.
+
+BUILD FAILED in 13s
+15 actionable tasks: 1 executed, 14 up-to-date
