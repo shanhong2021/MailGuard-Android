@@ -231,13 +231,38 @@ public final class ReplySupport {
 
     static String htmlToText(String s) {
         if (s == null) return "";
-        return s.replaceAll("(?is)<(script|style)[^>]*>.*?</\\1>", " ")
+        String t = s.replaceAll("(?is)<(script|style)[^>]*>.*?(?:</\\1>|</head>|$)", " ")
                 .replaceAll("(?i)<br\\s*/?>|</p>|</div>|</tr>|</li>", "\n")
                 .replaceAll("<[^>]+>", " ")
                 .replace("&nbsp;", " ").replace("&amp;", "&")
                 .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
-                .replace('\r', ' ').replaceAll("\\n[ \\t]+", "\n")
-                .replaceAll("\\n{3,}", "\n\n").trim();
+                .replace('\r', ' ').replaceAll("\\n[ \\t]+", "\n");
+        return cleanBodyText(t);
+    }
+
+    /** 剥掉邮件正文里残留的 CSS 样式规则（部分邮件把 HTML/CSS 源码直接当纯文本发）。 */
+    static String cleanBodyText(String s) {
+        if (s == null || s.isEmpty()) return "";
+        String[] lines = s.replace('\r', ' ').split("\n");
+        StringBuilder out = new StringBuilder();
+        for (String line : lines) {
+            if (isCssNoise(line.trim())) continue;
+            out.append(line).append('\n');
+        }
+        return out.toString().replaceAll("\\n{3,}", "\n\n").trim();
+    }
+
+    private static boolean isCssNoise(String line) {
+        if (line.isEmpty() || line.length() > 400) return false;
+        if (!(line.contains("{") && line.contains("}"))) return false;
+        if (!Pattern.compile("(?i)(?:font-size|font-family|margin|padding|color|text-decoration|background|border|line-height|display|width|height)\\s*:")
+                .matcher(line).find()) return false;
+        int cjk = 0;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (c >= 0x4E00 && c <= 0x9FFF) cjk++;
+        }
+        return cjk <= 2;
     }
 
     static String charsetOf(String contentType) {

@@ -224,7 +224,9 @@ public class MainActivity extends Activity {
     private void updatePermStatusText() {
         if (permStatusText == null) return;
         boolean ok = AlertNotifier.notificationsEnabled(this);
-        permStatusText.setText(ok ? "系统通知权限：已开启（切后台也能收到通知栏提醒）" : "系统通知权限：未开启（前台弹框和铃声不受影响，建议开启）");
+        permStatusText.setText((ok ? "系统通知权限：已开启（切后台也能收到通知栏提醒）"
+                : "系统通知权限：未开启（前台弹框和铃声不受影响，建议开启）")
+                + "\n桌面图标数字角标由系统通知驱动；若图标上仍不显示数字，请在手机「设置 → 通知 → 桌面图标角标 / 角标管理」中允许 MailGuard 显示角标。");
         permStatusText.setTextColor(Color.parseColor(ok ? "#15803D" : "#B45309"));
     }
 
@@ -951,19 +953,24 @@ public class MainActivity extends Activity {
         selectedKey = it.key;
         renderList();
 
-        LinearLayout content = vbox();
-        content.setPadding(dp(14), dp(6), dp(14), dp(8));
-        TextView subj = label(it.subject == null || it.subject.isEmpty() ? "（无主题）" : it.subject, 17, "#111827", true);
+        // 标题与发件人固定在弹窗顶部，正文再长、再怎么滚动都不会把标题滚没
+        LinearLayout header = vbox();
+        header.setPadding(dp(14), dp(10), dp(14), dp(8));
+        header.setBackgroundColor(Color.parseColor("#F8FAFC"));
+        TextView subj = label("主题：" + (it.subject == null || it.subject.isEmpty() ? "（无主题）" : it.subject),
+                17.5f, "#111827", true);
         subj.setSingleLine(false);
-        content.addView(subj);
+        header.addView(subj);
 
         String fromTxt = it.senderName == null || it.senderName.isEmpty() ? it.sender : (it.senderName + " <" + it.sender + ">");
         TextView meta = label("发件人：" + fromTxt + "\n账号：" + it.accountLabel + "（" + it.folder + "）\n时间：" + it.date,
                 12.5f, "#64748B", false);
         meta.setLineSpacing(dp(2), 1f);
-        meta.setPadding(0, dp(6), 0, dp(10));
-        content.addView(meta);
+        meta.setPadding(0, dp(6), 0, 0);
+        header.addView(meta);
 
+        LinearLayout content = vbox();
+        content.setPadding(dp(14), dp(8), dp(14), dp(8));
         final TextView bodyView = label("", 15.5f, "#1F2937", false);
         bodyView.setTextIsSelectable(true);
         bodyView.setLineSpacing(dp(3), 1.05f);
@@ -975,11 +982,14 @@ public class MainActivity extends Activity {
         }
         content.addView(bodyView);
 
-        ScrollView sv = new ScrollView(this);
+        final ScrollView sv = new ScrollView(this);
+        // 阻止可选择的正文抢焦点把滚动区拉到正文开头（否则标题会被顶出屏幕）
+        sv.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
         sv.addView(content);
-        int scrollPx = (int) (getResources().getDisplayMetrics().heightPixels * 0.36f);
+        int scrollPx = (int) (getResources().getDisplayMetrics().heightPixels * 0.32f);
 
         LinearLayout container = vbox();
+        container.addView(header);
         container.addView(sv, lp(ViewGroup.LayoutParams.MATCH_PARENT, scrollPx));
 
         // 底部固定按钮区：不受正文长短影响，永远可点
@@ -1027,6 +1037,7 @@ public class MainActivity extends Activity {
         if (dlg.getWindow() != null) {
             dlg.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         }
+        sv.post(() -> sv.scrollTo(0, 0));
 
         if (cached == null) {
             new Thread(() -> {
@@ -1157,12 +1168,13 @@ public class MainActivity extends Activity {
                 + items.get(0).sender + "｜" + items.get(0).subject + (inForeground ? "" : "（后台）"));
 
         if (inForeground) {
-            // 前台：直接播放器响铃 + 弹窗；不再发带声通知，避免和播放器双重响铃
+            // 前台：直接播放器响铃 + 弹窗；同时发一条静默计数通知，驱动桌面图标数字角标（不会双重响铃）
             String playRes = soundOn ? AlertNotifier.playSound(this, ui) : "铃声开关已关闭";
             appendLog("info", "新邮件提醒", playRes);
             if (popupOn) {
                 showNewMailPopup(items);
-            } else if (sysOn && AlertNotifier.notificationsEnabled(this)) {
+            }
+            if (sysOn && AlertNotifier.notificationsEnabled(this)) {
                 AlertNotifier.postNotification(this, items, false, store.getInt("new_mail_unread", 0));
             }
         } else {
@@ -1181,6 +1193,7 @@ public class MainActivity extends Activity {
         bNewMail.setText("新邮件 " + n);
         bNewMail.setBackground(roundBg(n > 0 ? "#DC2626" : "#1E40AF", 8));
         bNewMail.setTextColor(Color.WHITE);
+        AlertNotifier.syncBadge(this, n);
     }
 
     private void recordNewArrivals(List<Engine.MailItem> items) {

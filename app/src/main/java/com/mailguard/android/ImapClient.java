@@ -498,7 +498,7 @@ public class ImapClient implements AutoCloseable {
             String cs = ReplySupport.charsetOf(headerValue(htmlHeaders, "Content-Type"));
             decoded = ReplySupport.htmlToText(ReplySupport.decodeBody(partHtml, cte, cs));
         }
-        mail.body = decoded == null ? "" : decoded.trim();
+        mail.body = decoded == null ? "" : ReplySupport.cleanBodyText(decoded.trim());
         if (mail.body.length() > 8000) mail.body = mail.body.substring(0, 8000);
         String clean = mail.body.replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
         mail.snippet = clean.length() > 400 ? clean.substring(0, 400) : clean;

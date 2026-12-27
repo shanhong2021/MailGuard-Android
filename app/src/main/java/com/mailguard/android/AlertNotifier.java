@@ -12,14 +12,16 @@ import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Handler;
 import android.provider.Settings;
+import android.service.notification.StatusBarNotification;
 
 import java.util.ArrayList;
 import java.util.List;
 
 /** 新邮件提醒：可靠声音播放（MediaPlayer + 静音自动兜底）与系统通知（高优先级带声 / 低优先级静默双通道）。 */
 public class AlertNotifier {
-    public static final String CHANNEL_ALERT = "mail_arrival_alert_v2";
-    public static final String CHANNEL_SILENT = "mail_arrival_silent_v2";
+    // v3：重建通道以启用/保持桌面图标数字角标（已创建通道的 showBadge 不可再改）
+    public static final String CHANNEL_ALERT = "mail_arrival_alert_v3";
+    public static final String CHANNEL_SILENT = "mail_arrival_silent_v3";
     public static final String LEGACY_CHANNEL = "mail_arrival_high";
     private static final int NOTIF_ID = 1001;
     private static MediaPlayer currentMp;
@@ -36,11 +38,11 @@ public class AlertNotifier {
             alert.setDescription("软件在后台时收到新邮件的通知，带铃声和震动");
             nm.createNotificationChannel(alert);
 
-            NotificationChannel silent = new NotificationChannel(CHANNEL_SILENT, "新邮件提醒（仅记录不响铃）", NotificationManager.IMPORTANCE_LOW);
+            NotificationChannel silent = new NotificationChannel(CHANNEL_SILENT, "新邮件静默通知（桌面角标）", NotificationManager.IMPORTANCE_DEFAULT);
             silent.setSound(null, null);
             silent.enableVibration(false);
-            silent.setShowBadge(false);
-            silent.setDescription("前台已经播放过声音时的静默通知栏记录");
+            silent.setShowBadge(true);
+            silent.setDescription("不响铃，只提供通知栏记录与桌面图标新邮件数字角标");
             nm.createNotificationChannel(silent);
         } catch (Exception ignored) {
         }
@@ -153,29 +155,36 @@ public class AlertNotifier {
     }
 
     public static void postNotification(Context ctx, List<Engine.MailItem> items, boolean withSound, int unreadCount) {
-        if (items == null || items.isEmpty()) return;
+        int count = Math.max(unreadCount, items == null ? 0 : items.size());
+        if ((items == null || items.isEmpty()) && count <= 0) return;
         ensureChannel(ctx);
         try {
-            String firstSender = shortSender(items.get(0));
-            String title = items.size() == 1
-                    ? "新邮件（" + categoryLabel(items.get(0).panel) + "）｜" + firstSender
-                    : "收到 " + items.size() + " 封新邮件｜" + firstSender + " 等";
-
+            String title;
             StringBuilder sb = new StringBuilder();
-            int max = Math.min(items.size(), 6);
-            for (int i = 0; i < max; i++) {
-                Engine.MailItem it = items.get(i);
-                sb.append('[').append(categoryLabel(it.panel)).append("] ")
-                        .append(shortSender(it)).append("：")
-                        .append(subj(it)).append('\n');
+            int nItems = items == null ? 0 : items.size();
+            if (nItems > 0) {
+                String firstSender = shortSender(items.get(0));
+                title = (count > 0 ? "新邮件 " + count + " 封｜" : "")
+                        + (nItems == 1 ? "（" + categoryLabel(items.get(0).panel) + "）" + firstSender : firstSender + " 等");
+                int max = Math.min(nItems, 6);
+                for (int i = 0; i < max; i++) {
+                    Engine.MailItem it = items.get(i);
+                    sb.append('[').append(categoryLabel(it.panel)).append("] ")
+                            .append(shortSender(it)).append("：")
+                            .append(subj(it)).append('\n');
+                }
+                if (nItems > max) sb.append("…共 ").append(nItems).append(" 封，点击查看");
+            } else {
+                title = "新邮件 " + count + " 封｜点击查看";
+                sb.append("有 ").append(count).append(" 封未查看的新邮件");
             }
-            if (items.size() > max) sb.append("…共 ").append(items.size()).append(" 封，点击查看");
 
             Intent intent = new Intent(ctx, MainActivity.class);
             intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
             PendingIntent pi = PendingIntent.getActivity(ctx, 0, intent,
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
+            // 通知常驻到「新邮件 N」清零，桌面图标角标才能持续显示数字；不设 ongoing，用户仍可手动清除
             Notification.Builder b = new Notification.Builder(ctx, withSound ? CHANNEL_ALERT : CHANNEL_SILENT)
                     .setSmallIcon(android.R.drawable.ic_dialog_email)
                     .setColor(android.graphics.Color.parseColor("#2563EB"))
@@ -183,11 +192,35 @@ public class AlertNotifier {
                     .setContentText(sb.toString().replace('\n', ' ').trim())
                     .setStyle(new Notification.BigTextStyle().bigText(sb.toString().trim()))
                     .setContentIntent(pi)
-                    .setAutoCancel(true);
-            if (unreadCount > 0) b.setNumber(unreadCount);
+                    .setAutoCancel(false)
+                    .setOngoing(false);
+            if (count > 0) b.setNumber(count);
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null && nm.areNotificationsEnabled()) {
                 nm.notify(NOTIF_ID, b.build());
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 让桌面图标数字角标与顶部「新邮件 N」保持一致；为 0 时清除通知。 */
+    public static void syncBadge(Context ctx, int unreadCount) {
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null || !nm.areNotificationsEnabled()) return;
+            boolean active = false;
+            for (StatusBarNotification sbn : nm.getActiveNotifications()) {
+                if (sbn.getId() == NOTIF_ID) {
+                    active = true;
+                    if (unreadCount > 0 && sbn.getNotification() != null
+                            && sbn.getNotification().number == unreadCount) return;
+                    break;
+                }
+            }
+            if (unreadCount <= 0) {
+                if (active) nm.cancel(NOTIF_ID);
+            } else {
+                postNotification(ctx, null, false, unreadCount);
             }
         } catch (Exception ignored) {
         }
