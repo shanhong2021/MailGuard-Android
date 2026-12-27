@@ -66,6 +66,12 @@ public class MainActivity extends Activity {
     private String selectedKey = null;
     private boolean busy = false;
     private boolean destroyed = false;
+    private boolean inForeground = false;
+    private boolean notifPermAsked = false;
+    private AlertDialog newMailDialog;
+    private TextView permStatusText;
+    private Runnable scanRunnable;
+    private Button bAlert;
     private String pendingImport = null;
     private android.view.ScaleGestureDetector scaleDetector;
     private static int sRestorePanel = -1;
@@ -142,7 +148,11 @@ public class MainActivity extends Activity {
                     renderList();
                 });
             }
+            @Override public void onNewArrivals(List<Engine.MailItem> items) {
+                ui.post(() -> handleNewArrivals(items));
+            }
         });
+        AlertNotifier.ensureChannel(this);
 
         appendLog("info", "系统", "软件已启动，名单与已处理 UID 已从本地加载");
         accountFilterId = sRestoreAccFilter;
@@ -169,8 +179,47 @@ public class MainActivity extends Activity {
 
     // ---------- 界面 ----------
     @Override
+    protected void onResume() {
+        super.onResume();
+        inForeground = true;
+        updatePermStatusText();
+        if (android.os.Build.VERSION.SDK_INT >= 33 && !notifPermAsked
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            notifPermAsked = true;
+            try {
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1005);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        inForeground = false;
+        super.onPause();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        updatePermStatusText();
+    }
+
+    private void updatePermStatusText() {
+        if (permStatusText == null) return;
+        boolean ok = AlertNotifier.notificationsEnabled(this);
+        permStatusText.setText(ok ? "系统通知权限：已开启（切后台也能收到通知栏提醒）" : "系统通知权限：未开启（前台弹框和铃声不受影响，建议开启）");
+        permStatusText.setTextColor(Color.parseColor(ok ? "#15803D" : "#B45309"));
+    }
+
+    @Override
     protected void onDestroy() {
         destroyed = true;
+        inForeground = false;
+        if (scanRunnable != null) ui.removeCallbacks(scanRunnable);
+        if (newMailDialog != null && newMailDialog.isShowing()) {
+            try { newMailDialog.dismiss(); } catch (Exception ignored) {}
+        }
         super.onDestroy();
     }
 
@@ -402,14 +451,23 @@ public class MainActivity extends Activity {
         btnReply.setOnClickListener(v -> startReplySelected());
         replyBar.addView(btnReply, new LinearLayout.LayoutParams(0, sh(42), 1f));
         Button bFont = button("字号", "#1D4ED8", "#DBEAFE");
+        bFont.setPadding(dp(4), 0, dp(4), 0);
         bFont.setOnClickListener(v -> showFontScaleDialog());
-        LinearLayout.LayoutParams bfLp = lp(dp(64), sh(42));
-        bfLp.setMarginStart(dp(8));
+        LinearLayout.LayoutParams bfLp = lp(dp(54), sh(42));
+        bfLp.setMarginStart(dp(6));
         replyBar.addView(bFont, bfLp);
+        bAlert = button("提醒", "#1D4ED8", "#DBEAFE");
+        bAlert.setPadding(dp(4), 0, dp(4), 0);
+        bAlert.setOnClickListener(v -> showAlertSettingsDialog());
+        LinearLayout.LayoutParams baLp = lp(dp(56), sh(42));
+        baLp.setMarginStart(dp(6));
+        replyBar.addView(bAlert, baLp);
+        refreshAlertButton();
         Button bLog = button("日志", "#334155", "#EEF2F7");
+        bLog.setPadding(dp(4), 0, dp(4), 0);
         bLog.setOnClickListener(v -> showLogDialog());
-        LinearLayout.LayoutParams blLp = lp(dp(60), sh(42));
-        blLp.setMarginStart(dp(8));
+        LinearLayout.LayoutParams blLp = lp(dp(54), sh(42));
+        blLp.setMarginStart(dp(6));
         replyBar.addView(bLog, blLp);
         root.addView(replyBar, lp(ViewGroup.LayoutParams.MATCH_PARENT, sh(54)));
 
@@ -1003,13 +1061,229 @@ public class MainActivity extends Activity {
 
     private void scheduleScan() {
         if (destroyed) return;
-        ui.postDelayed(new Runnable() {
+        if (scanRunnable != null) ui.removeCallbacks(scanRunnable);
+        scanRunnable = new Runnable() {
             @Override public void run() {
                 if (destroyed) return;
                 if (!busy && !store.getAccounts().isEmpty()) runTask(() -> engine.syncAllAndLoad());
                 scheduleScan();
             }
-        }, Math.max(15000, store.getInt("interval_sec", 60) * 1000L));
+        };
+        ui.postDelayed(scanRunnable, Math.max(15000, store.getInt("interval_sec", 60) * 1000L));
+    }
+
+    private void refreshAlertButton() {
+        if (bAlert == null || store == null) return;
+        boolean on = store.getInt("notify_enabled", 1) == 1;
+        bAlert.setText(on ? "提醒" : "静音");
+        bAlert.setTextColor(Color.parseColor(on ? "#1D4ED8" : "#6B7280"));
+        bAlert.setBackground(roundBg(on ? "#DBEAFE" : "#F3F4F6", 6));
+    }
+
+    private void handleNewArrivals(List<Engine.MailItem> items) {
+        if (destroyed || items == null || items.isEmpty()) return;
+        if (store.getInt("notify_enabled", 1) != 1) return;
+        boolean soundOn = store.getInt("notify_sound", 1) == 1;
+        boolean popupOn = store.getInt("notify_popup", 1) == 1;
+        boolean sysOn = store.getInt("notify_sysbar", 1) == 1;
+
+        appendLog("info", "新邮件提醒", "新到 " + items.size() + " 封："
+                + items.get(0).sender + "｜" + items.get(0).subject + (inForeground ? "" : "（后台）"));
+
+        if (inForeground) {
+            // 前台：直接播系统提示音 + 弹窗；通知栏留一条静默记录避免双响
+            if (soundOn) AlertNotifier.playSound(this, ui);
+            if (sysOn) AlertNotifier.postNotification(this, items, false);
+            if (popupOn) showNewMailPopup(items);
+        } else {
+            // 后台：优先走系统通知（自带铃声与震动），没开通知权限时用铃声兜底
+            if (sysOn && AlertNotifier.notificationsEnabled(this)) {
+                AlertNotifier.postNotification(this, items, soundOn);
+            } else if (soundOn) {
+                AlertNotifier.playSound(this, ui);
+            }
+        }
+    }
+
+    private void showNewMailPopup(List<Engine.MailItem> items) {
+        try {
+            if (newMailDialog != null && newMailDialog.isShowing()) newMailDialog.dismiss();
+            LinearLayout box = vbox();
+            box.setPadding(dp(14), dp(4), dp(14), dp(4));
+            box.addView(label("本次收到 " + items.size() + " 封新邮件，点任意一封可直接查看全文：", 13, "#475569", false));
+
+            int maxShow = Math.min(items.size(), 20);
+            for (int i = 0; i < maxShow; i++) {
+                final Engine.MailItem it = items.get(i);
+                LinearLayout row = vbox();
+                row.setPadding(dp(10), dp(8), dp(10), dp(8));
+                row.setBackground(roundBg("#F8FAFC", 8));
+                String tag = AlertNotifier.categoryLabel(it.panel);
+                String tagColor = Store.PANELS[0].equals(it.panel) ? "#7C3AED"
+                        : (Store.PANELS[1].equals(it.panel) ? "#15803D" : "#B45309");
+                row.addView(label("[" + tag + "] " + it.accountLabel, 12, tagColor, true));
+                String who = it.senderName == null || it.senderName.trim().isEmpty() ? it.sender : it.senderName.trim();
+                TextView tSender = label(who, 14, "#111827", true);
+                tSender.setSingleLine(true);
+                tSender.setEllipsize(TextUtils.TruncateAt.END);
+                row.addView(tSender);
+                TextView tSubj = label(it.subject == null || it.subject.isEmpty() ? "（无主题）" : it.subject, 13, "#334155", false);
+                tSubj.setSingleLine(true);
+                tSubj.setEllipsize(TextUtils.TruncateAt.END);
+                row.addView(tSubj);
+                LinearLayout.LayoutParams rp = lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rp.topMargin = dp(8);
+                row.setOnClickListener(v -> {
+                    if (newMailDialog != null) newMailDialog.dismiss();
+                    int idx = 1;
+                    for (int k = 0; k < Store.PANELS.length; k++) if (Store.PANELS[k].equals(it.panel)) idx = k;
+                    switchPanel(idx);
+                    openMailDetail(it);
+                });
+                box.addView(row, rp);
+            }
+            if (items.size() > maxShow) box.addView(label("…其余 " + (items.size() - maxShow) + " 封请在列表中查看", 12, "#64748B", false));
+            ScrollView sv = new ScrollView(this);
+            sv.addView(box);
+
+            newMailDialog = new AlertDialog.Builder(this)
+                    .setTitle("收到 " + items.size() + " 封新邮件")
+                    .setView(sv)
+                    .setNegativeButton("知道了", null)
+                    .setPositiveButton("查看邮件", (d, w) -> {
+                        Engine.MailItem it = items.get(0);
+                        int idx = 1;
+                        for (int k = 0; k < Store.PANELS.length; k++) if (Store.PANELS[k].equals(it.panel)) idx = k;
+                        switchPanel(idx);
+                        openMailDetail(it);
+                    })
+                    .show();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private android.widget.CheckBox alertCheckBox(String text, String key, int def, Runnable onChanged) {
+        android.widget.CheckBox cb = new android.widget.CheckBox(this);
+        cb.setText(text);
+        cb.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f * fontMul());
+        cb.setTextColor(Color.parseColor("#111827"));
+        cb.setMinHeight(0);
+        cb.setMinimumHeight(0);
+        cb.setMinimumWidth(0);
+        cb.setChecked(store.getInt(key, def) == 1);
+        cb.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            store.setInt(key, isChecked ? 1 : 0);
+            refreshAlertButton();
+            if (onChanged != null) onChanged.run();
+        });
+        return cb;
+    }
+
+    private void showAlertSettingsDialog() {
+        LinearLayout form = vbox();
+        form.setPadding(dp(16), dp(6), dp(16), dp(8));
+
+        final android.widget.CheckBox cbMaster = alertCheckBox("启用新邮件到达提醒（总开关）", "notify_enabled", 1, null);
+        form.addView(cbMaster);
+        final android.widget.CheckBox cbSound = alertCheckBox("响铃声（系统默认提示音）", "notify_sound", 1, null);
+        form.addView(cbSound);
+        final android.widget.CheckBox cbPopup = alertCheckBox("弹出提醒弹框（软件在前台时弹出，可直接点开看信）", "notify_popup", 1, null);
+        form.addView(cbPopup);
+        final android.widget.CheckBox cbSys = alertCheckBox("显示系统通知栏消息（软件切后台时收到通知）", "notify_sysbar", 1, null);
+        form.addView(cbSys);
+
+        Runnable syncSubState = () -> {
+            boolean m = cbMaster.isChecked();
+            cbSound.setEnabled(m); cbSound.setAlpha(m ? 1f : 0.45f);
+            cbPopup.setEnabled(m); cbPopup.setAlpha(m ? 1f : 0.45f);
+            cbSys.setEnabled(m); cbSys.setAlpha(m ? 1f : 0.45f);
+        };
+        syncSubState.run();
+        cbMaster.setOnCheckedChangeListener((b, checked) -> {
+            store.setInt("notify_enabled", checked ? 1 : 0);
+            refreshAlertButton();
+            syncSubState.run();
+        });
+
+        form.addView(label("提醒范围（默认只提醒白名单和验证码，避免广告邮件刷屏）：", 12.5f, "#475569", false));
+        android.widget.RadioGroup rg = new android.widget.RadioGroup(this);
+        android.widget.RadioButton rbImportant = new android.widget.RadioButton(this);
+        rbImportant.setId(101);
+        rbImportant.setText("只提醒白名单 + 码箱（推荐）");
+        rbImportant.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f * fontMul());
+        rbImportant.setTextColor(Color.parseColor("#1F2937"));
+        android.widget.RadioButton rbAll = new android.widget.RadioButton(this);
+        rbAll.setId(102);
+        rbAll.setText("除黑名单外全部提醒（含灰箱营销邮件）");
+        rbAll.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f * fontMul());
+        rbAll.setTextColor(Color.parseColor("#1F2937"));
+        rg.addView(rbImportant);
+        rg.addView(rbAll);
+        rg.check(store.getInt("notify_scope", 1) == 0 ? 102 : 101);
+        rg.setOnCheckedChangeListener((group, checkedId) -> store.setInt("notify_scope", checkedId == 102 ? 0 : 1));
+        form.addView(rg);
+
+        final int[] intervals = {30, 60, 120, 300};
+        final String[] intervalNames = {"30 秒", "1 分钟", "2 分钟", "5 分钟"};
+        Button bInterval = button("自动检查间隔：当前 " + store.getInt("interval_sec", 60) + " 秒（点按切换）", "#1D4ED8", "#EFF6FF");
+        bInterval.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13 * fontMul());
+        bInterval.setOnClickListener(v -> {
+            int cur = store.getInt("interval_sec", 60);
+            int next = 60;
+            for (int i = 0; i < intervals.length; i++) if (intervals[i] == cur) next = intervals[(i + 1) % intervals.length];
+            store.setInt("interval_sec", next);
+            String nm = String.valueOf(next) + " 秒";
+            for (int i = 0; i < intervals.length; i++) if (intervals[i] == next) nm = intervalNames[i];
+            bInterval.setText("自动检查间隔：当前 " + nm + "（点按切换）");
+            scheduleScan();
+            Toast.makeText(this, "已改为每 " + nm + " 自动检查一次", Toast.LENGTH_SHORT).show();
+        });
+        LinearLayout.LayoutParams biLp = lp(ViewGroup.LayoutParams.MATCH_PARENT, sh(40));
+        biLp.topMargin = dp(8);
+        form.addView(bInterval, biLp);
+
+        permStatusText = label("", 12, "#B45309", false);
+        LinearLayout.LayoutParams psLp = lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        psLp.topMargin = dp(10);
+        form.addView(permStatusText, psLp);
+        updatePermStatusText();
+
+        LinearLayout btnRow = hbox();
+        Button bTest = button("试听铃声", "#FFFFFF", "#2563EB");
+        bTest.setOnClickListener(v -> {
+            store.setInt("notify_sound", 1);
+            cbSound.setChecked(true);
+            AlertNotifier.playSound(this, ui);
+        });
+        btnRow.addView(bTest, new LinearLayout.LayoutParams(0, sh(38), 1f));
+        Button bGrant = button("开启系统通知权限", "#0D9488", "#E6F7F4");
+        bGrant.setOnClickListener(v -> {
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                try { requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1005); } catch (Exception ignored) {}
+            }
+            // 跳转系统通知设置页方便手动打开
+            try {
+                android.content.Intent it = new android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                it.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName());
+                startActivity(it);
+            } catch (Exception ignored) {}
+            ui.postDelayed(this::updatePermStatusText, 1500);
+        });
+        LinearLayout.LayoutParams bgLp = new LinearLayout.LayoutParams(0, sh(38), 1f);
+        bgLp.setMarginStart(dp(8));
+        btnRow.addView(bGrant, bgLp);
+        LinearLayout.LayoutParams brLp = lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        brLp.topMargin = dp(10);
+        form.addView(btnRow, brLp);
+
+        ScrollView sv = new ScrollView(this);
+        sv.addView(form);
+        AlertDialog d = new AlertDialog.Builder(this)
+                .setTitle("新邮件提醒设置")
+                .setView(sv)
+                .setPositiveButton("完成", null)
+                .setOnDismissListener(dlg -> { permStatusText = null; refreshAlertButton(); })
+                .show();
     }
 
     // ---------- 回复邮件与附件 ----------
