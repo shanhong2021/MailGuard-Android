@@ -185,7 +185,7 @@ public final class ReplySupport {
         return m.find() ? m.group(0) : "";
     }
 
-    private static String extractPlainBody(byte[] raw) {
+    static String extractPlainBody(byte[] raw) {
         try {
             String latin = new String(raw, StandardCharsets.ISO_8859_1);
             int sep = latin.indexOf("\r\n\r\n");
@@ -222,18 +222,30 @@ public final class ReplySupport {
                 return "";
             }
             String cte = ImapClient.headerValue(headers, "Content-Transfer-Encoding");
-            return decodeBody(body, cte, charsetOf(ImapClient.headerValue(headers, "Content-Type"))).trim();
+            String decoded = decodeBody(body, cte, charsetOf(ImapClient.headerValue(headers, "Content-Type")));
+            return ctype.contains("text/html") ? htmlToText(decoded) : decoded.trim();
         } catch (Exception e) {
             return "";
         }
     }
 
-    private static String charsetOf(String contentType) {
+    static String htmlToText(String s) {
+        if (s == null) return "";
+        return s.replaceAll("(?is)<(script|style)[^>]*>.*?</\\1>", " ")
+                .replaceAll("(?i)<br\\s*/?>|</p>|</div>|</tr>|</li>", "\n")
+                .replaceAll("<[^>]+>", " ")
+                .replace("&nbsp;", " ").replace("&amp;", "&")
+                .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+                .replace('\r', ' ').replaceAll("\\n[ \\t]+", "\n")
+                .replaceAll("\\n{3,}", "\n\n").trim();
+    }
+
+    static String charsetOf(String contentType) {
         Matcher cm = Pattern.compile("(?i)charset\\s*=\\s*[\"']?([a-zA-Z0-9_\\-]+)").matcher(contentType == null ? "" : contentType);
         return cm.find() ? cm.group(1) : "UTF-8";
     }
 
-    private static String decodeBody(String bodyIso, String cte, String charsetName) {
+    static String decodeBody(String bodyIso, String cte, String charsetName) {
         try {
             String c = cte == null ? "" : cte.toLowerCase(Locale.ROOT).trim();
             byte[] bytes;

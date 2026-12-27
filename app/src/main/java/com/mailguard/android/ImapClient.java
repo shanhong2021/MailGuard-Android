@@ -439,39 +439,42 @@ public class ImapClient implements AutoCloseable {
         mail.subject = subject.isEmpty() ? "(无主题)" : subject;
         mail.date = date.length() > 32 ? date.substring(0, 32) : date;
 
-        // 提取正文（优先 text/plain 部分）
-        String charset = "UTF-8";
-        Matcher cm = Pattern.compile("charset\\s*=\\s*[\"']?([a-zA-Z0-9_\\-]+)").matcher(ctype);
-        if (cm.find()) charset = cm.group(1);
-
-        byte[] bodyBytes = bodyLatin.getBytes(StandardCharsets.ISO_8859_1);
-        if (ctype.toLowerCase(Locale.ROOT).contains("multipart")) {
-            Matcher part = Pattern.compile("(?i)Content-Type:\\s*text/plain([^\\r\\n]*)").matcher(bodyLatin);
-            if (part.find()) {
-                int bodyStart = bodyLatin.indexOf("\r\n\r\n", part.end());
-                if (bodyStart < 0) bodyStart = bodyLatin.indexOf("\n\n", part.end());
-                if (bodyStart > 0) {
-                    int cut = bodyLatin.length();
-                    Matcher boundary = Pattern.compile("(?m)^--[^\\r\\n]{1,80}$").matcher(bodyLatin);
-                    while (boundary.find()) {
-                        if (boundary.start() > bodyStart) {
-                            cut = boundary.start();
-                            break;
-                        }
+        // 提取正文：优先用 ReplySupport 的完整 MIME 解码（正确处理 quoted-printable / base64 / 多部分边界）
+        String decoded = ReplySupport.extractPlainBody(raw);
+        if (decoded.isEmpty()) {
+            // 纯 HTML 邮件兜底：取 text/html 段（或直接正文）按 CTE 解码并去标签
+            String partHtml = bodyLatin;
+            String htmlHeaders = headers;
+            if (ctype.toLowerCase(Locale.ROOT).contains("multipart")) {
+                Matcher hm = Pattern.compile("(?i)Content-Type:\\s*text/html").matcher(bodyLatin);
+                if (hm.find()) {
+                    int hs = bodyLatin.lastIndexOf("\n", hm.start());
+                    hs = hs < 0 ? 0 : hs + 1;
+                    int pSep = bodyLatin.indexOf("\r\n\r\n", hm.end());
+                    int pLen = 4;
+                    if (pSep < 0 || pSep - hm.end() > 800) {
+                        pSep = bodyLatin.indexOf("\n\n", hm.end());
+                        pLen = 2;
                     }
-                    String pct = part.group(1);
-                    Matcher pcm = Pattern.compile("charset\\s*=\\s*[\"']?([a-zA-Z0-9_\\-]+)").matcher(pct);
-                    if (pcm.find()) charset = pcm.group(1);
-                    bodyBytes = bodyLatin.substring(bodyStart + 4, Math.min(cut, bodyLatin.length()))
-                            .getBytes(StandardCharsets.ISO_8859_1);
+                    if (pSep > 0) {
+                        htmlHeaders = bodyLatin.substring(hs, pSep);
+                        int cut = bodyLatin.length();
+                        Matcher boundary = Pattern.compile("(?m)^--[^\\r\\n]{1,80}$").matcher(bodyLatin);
+                        while (boundary.find()) {
+                            if (boundary.start() > pSep) {
+                                cut = boundary.start();
+                                break;
+                            }
+                        }
+                        partHtml = bodyLatin.substring(pSep + pLen, cut);
+                    }
                 }
             }
+            String cte = headerValue(htmlHeaders, "Content-Transfer-Encoding");
+            String cs = ReplySupport.charsetOf(headerValue(htmlHeaders, "Content-Type"));
+            decoded = ReplySupport.htmlToText(ReplySupport.decodeBody(partHtml, cte, cs));
         }
-        try {
-            mail.body = new String(bodyBytes, Charset.forName(charset));
-        } catch (Exception e) {
-            mail.body = new String(bodyBytes, StandardCharsets.UTF_8);
-        }
+        mail.body = decoded == null ? "" : decoded.trim();
         if (mail.body.length() > 8000) mail.body = mail.body.substring(0, 8000);
         String clean = mail.body.replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
         mail.snippet = clean.length() > 400 ? clean.substring(0, 400) : clean;

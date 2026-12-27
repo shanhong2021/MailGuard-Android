@@ -63,7 +63,11 @@ public class MainActivity extends Activity {
     private final Set<String> checkedKeys = new HashSet<>();
     private String selectedKey = null;
     private boolean busy = false;
+    private boolean destroyed = false;
     private String pendingImport = null;
+    private android.view.ScaleGestureDetector scaleDetector;
+    private static int sRestorePanel = -1;
+    private static String sRestoreKey = null;
 
     private TextView progressText;
     private ProgressBar progressBar;
@@ -124,7 +128,14 @@ public class MainActivity extends Activity {
 
         appendLog("info", "系统", "软件已启动，名单与已处理 UID 已从本地加载");
         refreshAccountStrip();
-        switchPanel(0);
+        int initialPanel = sRestorePanel >= 0 ? sRestorePanel : 0;
+        sRestorePanel = -1;
+        switchPanel(initialPanel);
+        if (sRestoreKey != null) {
+            selectedKey = sRestoreKey;
+            sRestoreKey = null;
+            renderList();
+        }
         if (!store.getAccounts().isEmpty()) {
             runTask(() -> engine.syncAllAndLoad());
         } else {
@@ -134,8 +145,24 @@ public class MainActivity extends Activity {
     }
 
     // ---------- 界面 ----------
+    @Override
+    protected void onDestroy() {
+        destroyed = true;
+        super.onDestroy();
+    }
+
     private int dp(float v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private float fontMul() {
+        int pct = store != null ? store.getInt("ui_font_pct", 115) : 115;
+        return pct / 100f;
+    }
+
+    // 随字体档位同步增长的组件高度，防止字变大后在固定高度里被截断
+    private int sh(float baseDp) {
+        return dp(baseDp * Math.max(1f, fontMul()));
     }
 
     private LinearLayout.LayoutParams lp(int w, int h) {
@@ -165,7 +192,7 @@ public class MainActivity extends Activity {
         TextView t = new TextView(this);
         t.setText(text);
         // 用 DIP 固定显示尺寸，避免系统字体调得很大时把按钮和列表撑爆
-        t.setTextSize(TypedValue.COMPLEX_UNIT_DIP, sizeDp);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_DIP, sizeDp * fontMul());
         t.setTextColor(Color.parseColor(color));
         if (bold) t.setTypeface(null, Typeface.BOLD);
         return t;
@@ -174,7 +201,7 @@ public class MainActivity extends Activity {
     private Button button(String text, String fg, String bg) {
         Button b = new Button(this);
         b.setText(text);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f * fontMul());
         b.setTextColor(Color.parseColor(fg));
         b.setBackgroundTintList(null);
         b.setBackground(roundBg(bg, 6));
@@ -217,7 +244,7 @@ public class MainActivity extends Activity {
         header.setBackgroundColor(Color.parseColor("#2563EB"));
         header.setPadding(dp(12), 0, dp(8), 0);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = label("邮件四分类管家", 16, "#FFFFFF", true);
+        TextView title = label("邮件四分类管家", 16.5f, "#FFFFFF", true);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
         header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -228,11 +255,11 @@ public class MainActivity extends Activity {
         Button bRefresh = button("刷新", "#FFFFFF", "#1D4ED8");
         bRefresh.setOnClickListener(v -> runTask(() -> engine.syncAllAndLoad()));
         for (Button b : new Button[]{bAcc, bRules, bRefresh}) {
-            LinearLayout.LayoutParams p = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
-            p.setMarginStart(dp(6));
+            LinearLayout.LayoutParams p = lp(ViewGroup.LayoutParams.WRAP_CONTENT, sh(32));
+            p.setMarginStart(dp(5));
             header.addView(b, p);
         }
-        root.addView(header, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        root.addView(header, lp(ViewGroup.LayoutParams.MATCH_PARENT, sh(50)));
 
         // 2. 同步进度（仅同步时显示）
         progressRow = hbox();
@@ -257,7 +284,7 @@ public class MainActivity extends Activity {
         accountStrip.setPadding(dp(8), 0, dp(8), 0);
         accountStrip.setGravity(Gravity.CENTER_VERTICAL);
         accScroll.addView(accountStrip);
-        root.addView(accScroll, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)));
+        root.addView(accScroll, lp(ViewGroup.LayoutParams.MATCH_PARENT, sh(40)));
 
         // 4. 四个面板标签：等宽一行，无需横滑
         tabRow = hbox();
@@ -269,12 +296,12 @@ public class MainActivity extends Activity {
             final int idx = i;
             b.setOnClickListener(v -> switchPanel(idx));
             tabButtons[i] = b;
-            LinearLayout.LayoutParams tp = lp(0, dp(34));
+            LinearLayout.LayoutParams tp = lp(0, sh(36));
             tp.weight = 1f;
             if (i > 0) tp.setMarginStart(dp(6));
             tabRow.addView(b, tp);
         }
-        root.addView(tabRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+        root.addView(tabRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, sh(48)));
 
         // 5. 工具栏：第一行标题/数量/全选/删除，第二行三个分类按钮（各 1/3 宽）
         LinearLayout toolbar = vbox();
@@ -283,8 +310,8 @@ public class MainActivity extends Activity {
 
         LinearLayout toolTop = hbox();
         toolTop.setGravity(Gravity.CENTER_VERTICAL);
-        panelTitle = label("码箱", 14, "#111827", true);
-        panelCount = label("0 封", 12, "#64748B", false);
+        panelTitle = label("码箱", 15, "#111827", true);
+        panelCount = label("0 封", 12.5f, "#64748B", false);
         LinearLayout.LayoutParams pcLp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         pcLp.setMarginStart(dp(6));
         toolTop.addView(panelTitle);
@@ -300,11 +327,11 @@ public class MainActivity extends Activity {
         });
         btnClear = button("删除所选", "#DC2626", "#FEE2E2");
         btnClear.setOnClickListener(v -> onDeleteSelected());
-        toolTop.addView(btnSelectAll, lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
-        LinearLayout.LayoutParams bcLp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+        toolTop.addView(btnSelectAll, lp(ViewGroup.LayoutParams.WRAP_CONTENT, sh(32)));
+        LinearLayout.LayoutParams bcLp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, sh(32));
         bcLp.setMarginStart(dp(6));
         toolTop.addView(btnClear, bcLp);
-        toolbar.addView(toolTop, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(34)));
+        toolbar.addView(toolTop, lp(ViewGroup.LayoutParams.MATCH_PARENT, sh(36)));
 
         actionRow = hbox();
         actionRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -313,12 +340,12 @@ public class MainActivity extends Activity {
             Button b = button(actionLabel(cat), st[0], st[1]);
             b.setOnClickListener(v -> onManualAction(cat));
             actionButtons.put(cat, b);
-            LinearLayout.LayoutParams ap = lp(0, dp(34));
+            LinearLayout.LayoutParams ap = lp(0, sh(38));
             ap.weight = 1f;
             if (actionRow.getChildCount() > 0) ap.setMarginStart(dp(6));
             actionRow.addView(b, ap);
         }
-        toolbar.addView(actionRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
+        toolbar.addView(actionRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, sh(44)));
         root.addView(toolbar, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // 6. 邮件列表：占满所有剩余空间（不再与预览/日志挤分高度）
@@ -328,23 +355,29 @@ public class MainActivity extends Activity {
         listView.setDividerHeight(dp(1));
         adapter = new MailAdapter();
         listView.setAdapter(adapter);
+        setupPinchZoom();
         root.addView(listView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // 7. 底部固定回复栏 + 日志入口
+        // 7. 底部固定回复栏 + 字号调节 + 日志入口
         LinearLayout replyBar = hbox();
         replyBar.setBackgroundColor(Color.WHITE);
         replyBar.setPadding(dp(10), dp(6), dp(10), dp(6));
         replyBar.setGravity(Gravity.CENTER_VERTICAL);
         btnReply = button("回复选中邮件", "#FFFFFF", "#2563EB");
-        btnReply.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+        btnReply.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f * fontMul());
         btnReply.setOnClickListener(v -> startReplySelected());
-        replyBar.addView(btnReply, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        replyBar.addView(btnReply, new LinearLayout.LayoutParams(0, sh(42), 1f));
+        Button bFont = button("字号", "#1D4ED8", "#DBEAFE");
+        bFont.setOnClickListener(v -> showFontScaleDialog());
+        LinearLayout.LayoutParams bfLp = lp(dp(64), sh(42));
+        bfLp.setMarginStart(dp(8));
+        replyBar.addView(bFont, bfLp);
         Button bLog = button("日志", "#334155", "#EEF2F7");
         bLog.setOnClickListener(v -> showLogDialog());
-        LinearLayout.LayoutParams blLp = lp(dp(60), dp(40));
+        LinearLayout.LayoutParams blLp = lp(dp(60), sh(42));
         blLp.setMarginStart(dp(8));
         replyBar.addView(bLog, blLp);
-        root.addView(replyBar, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+        root.addView(replyBar, lp(ViewGroup.LayoutParams.MATCH_PARENT, sh(54)));
 
         logText = label("", 11, "#334155", false);
         logText.setTextIsSelectable(true);
@@ -357,6 +390,69 @@ public class MainActivity extends Activity {
         statusText.setGravity(Gravity.CENTER_VERTICAL);
         statusText.setPadding(dp(10), 0, dp(10), 0);
         root.addView(statusText, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(24)));
+    }
+
+    private void setupPinchZoom() {
+        scaleDetector = new android.view.ScaleGestureDetector(this,
+                new android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                    private int startPct = 115;
+                    private int targetPct = 115;
+
+                    @Override public boolean onScaleBegin(android.view.ScaleGestureDetector d) {
+                        startPct = store.getInt("ui_font_pct", 115);
+                        targetPct = startPct;
+                        return true;
+                    }
+
+                    @Override public boolean onScale(android.view.ScaleGestureDetector d) {
+                        targetPct = Math.round(startPct * d.getScaleFactor());
+                        targetPct = Math.max(85, Math.min(165, targetPct));
+                        return true;
+                    }
+
+                    @Override public void onScaleEnd(android.view.ScaleGestureDetector d) {
+                        if (targetPct != store.getInt("ui_font_pct", 115)) {
+                            store.setInt("ui_font_pct", targetPct);
+                            sRestorePanel = currentPanel;
+                            sRestoreKey = selectedKey;
+                            recreate();
+                        }
+                    }
+                });
+        listView.setOnTouchListener(new View.OnTouchListener() {
+            private boolean pinchHandling = false;
+
+            @Override public boolean onTouch(View v, android.view.MotionEvent ev) {
+                scaleDetector.onTouchEvent(ev);
+                int action = ev.getActionMasked();
+                if (ev.getPointerCount() >= 2 || scaleDetector.isInProgress()) pinchHandling = true;
+                if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
+                    boolean ret = pinchHandling;
+                    pinchHandling = false;
+                    return ret;
+                }
+                return pinchHandling;
+            }
+        });
+    }
+
+    private void showFontScaleDialog() {
+        int cur = store.getInt("ui_font_pct", 115);
+        String[] labels = {"紧凑（100%）", "标准偏大 · 默认（115%）", "特大（130%）", "超大（150%）"};
+        final int[] vals = {100, 115, 130, 150};
+        int checked = 1;
+        for (int i = 0; i < vals.length; i++) if (vals[i] == cur) checked = i;
+        new AlertDialog.Builder(this)
+                .setTitle("调整界面字号（也可在列表上双指捏合缩放）")
+                .setSingleChoiceItems(labels, checked, (d, which) -> {
+                    store.setInt("ui_font_pct", vals[which]);
+                    sRestorePanel = currentPanel;
+                    sRestoreKey = selectedKey;
+                    d.dismiss();
+                    recreate();
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void showLogDialog() {
@@ -405,20 +501,20 @@ public class MainActivity extends Activity {
             chip.setBackground(roundBg(st[1], 14));
             chip.setGravity(Gravity.CENTER_VERTICAL);
             chip.setPadding(dp(10), 0, dp(4), 0);
-            TextView name = label("● " + acc.label() + " " + (acc.enabled ? "在线" : "停用"), 11, st[0], true);
+            TextView name = label("● " + acc.label() + " " + (acc.enabled ? "在线" : "停用"), 11.5f, st[0], true);
             name.setSingleLine(true);
             chip.addView(name);
             if (acc.enabled) {
-                TextView re = label("重连", 10, "#1D4ED8", true);
+                TextView re = label("重连", 10.5f, "#1D4ED8", true);
                 re.setGravity(Gravity.CENTER);
                 re.setPadding(dp(8), 0, dp(8), 0);
                 re.setBackground(roundBg("#FFFFFF", 10));
                 re.setOnClickListener(v -> runTask(() -> engine.rescanAccount(acc.id)));
-                LinearLayout.LayoutParams reLp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(22));
+                LinearLayout.LayoutParams reLp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, sh(24));
                 reLp.setMarginStart(dp(8));
                 chip.addView(re, reLp);
             }
-            LinearLayout.LayoutParams clp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28));
+            LinearLayout.LayoutParams clp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, sh(30));
             clp.setMarginEnd(dp(6));
             accountStrip.addView(chip, clp);
         }
@@ -495,6 +591,7 @@ public class MainActivity extends Activity {
         if (comma >= 0 && comma <= 4) t = t.substring(comma + 2);
         int gmt = t.indexOf(" GMT");
         if (gmt > 0) t = t.substring(0, gmt);
+        t = t.replaceAll("\\s+(GMT|UTC|[+-]\\d{2}:?\\d{2}).*$", "");
         if (t.length() >= 19 && t.charAt(16) == ':') t = t.substring(0, 16);
         return t;
     }
@@ -507,7 +604,7 @@ public class MainActivity extends Activity {
             Engine.MailItem it = currentItems().get(i);
             LinearLayout row = hbox();
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(10), dp(8), dp(8), dp(8));
+            row.setPadding(dp(10), dp(10), dp(8), dp(10));
             row.setBackgroundColor(Color.parseColor(it.key.equals(selectedKey) ? "#E0ECFF" : (i % 2 == 0 ? "#FFFFFF" : "#F8FAFC")));
 
             CheckBox chk = new CheckBox(MainActivity.this);
@@ -520,21 +617,21 @@ public class MainActivity extends Activity {
                 if (c) checkedKeys.add(it.key); else checkedKeys.remove(it.key);
                 renderList();
             });
-            row.addView(chk, lp(dp(34), dp(48)));
+            row.addView(chk, lp(dp(36), sh(54)));
 
             LinearLayout body = vbox();
             String[] st = providerStyle(it.provider, it.shade);
             String tag = "QQ".equals(it.provider) ? "QQ" : "Gmail".equals(it.provider) ? "Gmail" : "YahooJP";
             String senderTxt = it.senderName == null || it.senderName.isEmpty() ? it.sender : it.senderName;
-            TextView l1 = label(tag + "·" + it.accountLabel + "  " + senderTxt, 11, st[0], true);
+            TextView l1 = label(tag + "·" + it.accountLabel + "  " + senderTxt, 12.5f, st[0], true);
             l1.setSingleLine(true);
             l1.setEllipsize(TextUtils.TruncateAt.END);
-            TextView l2 = label(it.subject == null || it.subject.isEmpty() ? "（无主题）" : it.subject, 14, "#111827", false);
+            TextView l2 = label(it.subject == null || it.subject.isEmpty() ? "（无主题）" : it.subject, 15.5f, "#111827", true);
             l2.setSingleLine(true);
             l2.setEllipsize(TextUtils.TruncateAt.END);
             String snip = it.snippet == null ? "" : it.snippet.replace('\n', ' ').trim();
             String l3txt = shortDate(it.date) + (snip.isEmpty() ? "" : "  " + snip);
-            TextView l3 = label(l3txt, 11, "#6B7280", false);
+            TextView l3 = label(l3txt, 12, "#6B7280", false);
             l3.setSingleLine(true);
             l3.setEllipsize(TextUtils.TruncateAt.END);
             body.addView(l1);
@@ -562,18 +659,18 @@ public class MainActivity extends Activity {
 
         LinearLayout content = vbox();
         content.setPadding(dp(14), dp(6), dp(14), dp(8));
-        TextView subj = label(it.subject == null || it.subject.isEmpty() ? "（无主题）" : it.subject, 16, "#111827", true);
+        TextView subj = label(it.subject == null || it.subject.isEmpty() ? "（无主题）" : it.subject, 17, "#111827", true);
         subj.setSingleLine(false);
         content.addView(subj);
 
         String fromTxt = it.senderName == null || it.senderName.isEmpty() ? it.sender : (it.senderName + " <" + it.sender + ">");
         TextView meta = label("发件人：" + fromTxt + "\n账号：" + it.accountLabel + "（" + it.folder + "）\n时间：" + it.date,
-                11, "#64748B", false);
+                12.5f, "#64748B", false);
         meta.setLineSpacing(dp(2), 1f);
         meta.setPadding(0, dp(6), 0, dp(10));
         content.addView(meta);
 
-        final TextView bodyView = label("", 14, "#1F2937", false);
+        final TextView bodyView = label("", 15.5f, "#1F2937", false);
         bodyView.setTextIsSelectable(true);
         bodyView.setLineSpacing(dp(3), 1.05f);
         ReplySupport.ReplyContext cached = bodyCache.get(it.key);
@@ -599,14 +696,14 @@ public class MainActivity extends Activity {
         for (String cat : panelButtons(it.panel)) {
             String[] st = styleFor(cat);
             Button cb = button(actionLabel(cat), st[0], st[1]);
-            cb.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11);
+            cb.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12 * fontMul());
             cb.setPadding(dp(2), 0, dp(2), 0);
             cb.setOnClickListener(v -> {
                 if (dlgRef[0] != null) dlgRef[0].dismiss();
                 selectedKey = it.key;
                 onManualActionFor(it, cat);
             });
-            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(0, dp(38));
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(0, sh(38));
             cp.weight = 1f;
             if (catRow.getChildCount() > 0) cp.setMarginStart(dp(6));
             catRow.addView(cb, cp);
@@ -617,15 +714,15 @@ public class MainActivity extends Activity {
         btnRow.setPadding(dp(12), dp(4), dp(12), dp(8));
         btnRow.setGravity(Gravity.CENTER_VERTICAL);
         Button bReply = button("回复此邮件", "#FFFFFF", "#2563EB");
-        bReply.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+        bReply.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f * fontMul());
         bReply.setOnClickListener(v -> {
             if (dlgRef[0] != null) dlgRef[0].dismiss();
             startReplyForItem(it);
         });
         Button bClose = button("关闭", "#334155", "#EEF2F7");
         bClose.setOnClickListener(v -> { if (dlgRef[0] != null) dlgRef[0].dismiss(); });
-        btnRow.addView(bReply, new LinearLayout.LayoutParams(0, dp(42), 1f));
-        LinearLayout.LayoutParams bcLp = lp(dp(68), dp(42));
+        btnRow.addView(bReply, new LinearLayout.LayoutParams(0, sh(42), 1f));
+        LinearLayout.LayoutParams bcLp = lp(dp(74), sh(42));
         bcLp.setMarginStart(dp(8));
         btnRow.addView(bClose, bcLp);
         container.addView(btnRow);
@@ -662,21 +759,22 @@ public class MainActivity extends Activity {
 
     // ---------- 任务与日志 ----------
     private void runTask(Runnable r) {
-        if (busy) return;
+        if (busy || destroyed) return;
         busy = true;
         setBusy(true);
         executor.execute(() -> {
             try {
                 r.run();
             } catch (Exception e) {
-                ui.post(() -> appendLog("error", "系统", "后台任务异常：" + e.getMessage()));
+                if (!destroyed) ui.post(() -> { if (!destroyed) appendLog("error", "系统", "后台任务异常：" + e.getMessage()); });
             } finally {
-                ui.post(() -> setBusy(false));
+                if (!destroyed) ui.post(() -> { if (!destroyed) setBusy(false); });
             }
         });
     }
 
     private void setBusy(boolean b) {
+        if (destroyed) return;
         busy = b;
         if (!b) progressRow.setVisibility(View.GONE);
         refreshAccountStrip();
@@ -701,8 +799,10 @@ public class MainActivity extends Activity {
     }
 
     private void scheduleScan() {
+        if (destroyed) return;
         ui.postDelayed(new Runnable() {
             @Override public void run() {
+                if (destroyed) return;
                 if (!busy && !store.getAccounts().isEmpty()) runTask(() -> engine.syncAllAndLoad());
                 scheduleScan();
             }
@@ -756,26 +856,28 @@ public class MainActivity extends Activity {
                 ctx != null ? ctx.loginUser : "", ctx != null ? ctx.deliveredTo : "", ctx != null ? ctx.toHeader : "");
 
         LinearLayout form = vbox();
-        form.setPadding(20, 8, 20, 8);
-        form.addView(label("发件账号：" + it.accountLabel + "   <" + fromDisp + ">", 11, "#64748B", false));
-        form.addView(label("收件人（多个地址用逗号分隔）", 11, "#334155", true));
+        form.setPadding(dp(16), dp(8), dp(16), dp(8));
+        form.addView(label("发件账号：" + it.accountLabel + "   <" + fromDisp + ">", 12.5f, "#64748B", false));
+        form.addView(label("收件人（多个地址用逗号分隔）", 12.5f, "#334155", true));
         replyToInput = new EditText(this);
         replyToInput.setSingleLine(true);
+        replyToInput.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f * fontMul());
         replyToInput.setText(ctx != null && !ctx.to.isEmpty() ? ctx.to : it.sender);
         replyToInput.setInputType(android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
         form.addView(replyToInput);
 
-        form.addView(label("主题", 11, "#334155", true));
+        form.addView(label("主题", 12.5f, "#334155", true));
         replySubjInput = new EditText(this);
         replySubjInput.setSingleLine(true);
+        replySubjInput.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f * fontMul());
         replySubjInput.setText(ctx != null && !ctx.subject.isEmpty() ? ctx.subject : ReplySupport.replySubject(it.subject));
         form.addView(replySubjInput);
 
-        form.addView(label("回复内容（上方直接输入，下方引用原文可删减）", 11, "#334155", true));
+        form.addView(label("回复内容（上方直接输入，下方引用原文可删减）", 12.5f, "#334155", true));
         replyBodyInput = new EditText(this);
         replyBodyInput.setMinLines(7);
         replyBodyInput.setGravity(Gravity.TOP | Gravity.START);
-        replyBodyInput.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+        replyBodyInput.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15.5f * fontMul());
         String quote = ctx != null
                 ? ReplySupport.formatQuote(ctx.origFrom, ctx.origDate, ctx.origSubject, ctx.body)
                 : ReplySupport.formatQuote(it.senderName.isEmpty() ? it.sender : it.senderName + " <" + it.sender + ">",
