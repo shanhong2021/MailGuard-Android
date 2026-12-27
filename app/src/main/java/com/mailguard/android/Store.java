@@ -124,6 +124,7 @@ public class Store {
     public static String[] preset(String provider) {
         if ("Gmail".equals(provider)) return new String[]{"imap.gmail.com", "Gmail"};
         if ("YahooJP".equals(provider)) return new String[]{"imap.mail.yahoo.co.jp", "YahooJP"};
+        if ("HotmailJP".equals(provider)) return new String[]{"imap-mail.outlook.com", "Hotmail"};
         return new String[]{"imap.qq.com", "QQ"};
     }
 

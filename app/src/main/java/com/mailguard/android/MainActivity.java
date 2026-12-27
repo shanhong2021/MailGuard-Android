@@ -52,6 +52,8 @@ public class MainActivity extends Activity {
     private static final int REQ_EXPORT = 1001;
     private static final int REQ_IMPORT = 1002;
     private static final int REQ_ATTACH = 1003;
+    private static final int REQ_SYNC_PKG = 1004;
+    private AlertDialog currentAccountDialog;
 
     private Store store;
     private Engine engine;
@@ -1130,7 +1132,45 @@ public class MainActivity extends Activity {
     // ---------- 账号管理 ----------
     private void showAccountDialog() {
         LinearLayout form = vbox();
-        form.setPadding(20, 10, 20, 4);
+        form.setPadding(dp(14), dp(8), dp(14), dp(8));
+
+        // 顶部：账号统一导入（免逐个录入）
+        LinearLayout syncBox = vbox();
+        syncBox.setBackground(roundBg("#EFF6FF", 12));
+        syncBox.setPadding(dp(12), dp(10), dp(12), dp(12));
+        syncBox.addView(label("账号一键同步（不用逐个输授权码）", 14, "#1D4ED8", true));
+        syncBox.addView(label("把电脑已登录好的邮箱和黑白灰名单直接搬到手机", 11, "#475569", false));
+
+        Button bLan = button("从电脑一键同步（同一 Wi-Fi）", "#FFFFFF", "#2563EB");
+        bLan.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13 * fontMul());
+        bLan.setOnClickListener(v -> {
+            if (currentAccountDialog != null) currentAccountDialog.dismiss();
+            showLanSyncDialog();
+        });
+        LinearLayout.LayoutParams bLanLp = lp(ViewGroup.LayoutParams.MATCH_PARENT, sh(42));
+        bLanLp.topMargin = dp(8);
+        syncBox.addView(bLan, bLanLp);
+
+        Button bPkg = button("从同步包文件导入（微信 / LanDrop）", "#1D4ED8", "#FFFFFF");
+        bPkg.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13 * fontMul());
+        bPkg.setOnClickListener(v -> {
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            it.addCategory(Intent.CATEGORY_OPENABLE);
+            it.setType("*/*");
+            try {
+                startActivityForResult(it, REQ_SYNC_PKG);
+            } catch (Exception e) {
+                Toast.makeText(this, "无法打开文件选择器：" + e.getMessage(), Toast.LENGTH_SHORT).show();
+            }
+        });
+        LinearLayout.LayoutParams bPkgLp = lp(ViewGroup.LayoutParams.MATCH_PARENT, sh(40));
+        bPkgLp.topMargin = dp(8);
+        syncBox.addView(bPkg, bPkgLp);
+
+        syncBox.addView(label("提示：电脑端打开【安卓版下载】点底部【同步账号到手机】，手机与本电脑同一 Wi-Fi 时选第一项最省事；不在同一网络就用电脑导出的 zip 同步包通过微信传过来导入。", 10, "#64748B", false));
+        form.addView(syncBox, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        form.addView(label("手动添加单个邮箱（备用）", 13, "#334155", true));
         Spinner sp = new Spinner(this);
         sp.setAdapter(new android.widget.ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
                 new String[]{"QQ", "Gmail", "YahooJP"}));
@@ -1154,29 +1194,245 @@ public class MainActivity extends Activity {
         form.addView(label("仅使用 QQ 授权码 / Gmail 应用专用密码 / Yahoo アプリパスワード。同类型可添加多个账号。",
                 10, "#1E40AF", false));
 
-        new AlertDialog.Builder(this)
+        ScrollView accountScroll = new ScrollView(this);
+        accountScroll.addView(form);
+        AlertDialog.Builder accBuilder = new AlertDialog.Builder(this)
                 .setTitle("账号管理")
-                .setView(form)
-                .setNeutralButton("查看已有账号", (d, w) -> showAccountList())
+                .setView(accountScroll)
+                .setNeutralButton("已有账号", (d, w) -> showAccountList())
                 .setNegativeButton("关闭", null)
-                .setPositiveButton("添加账号", (d, w) -> {
-                    String provider = sp.getSelectedItem().toString();
-                    String u = user.getText().toString().trim();
-                    String c = code.getText().toString().trim();
-                    if (!u.contains("@") || c.isEmpty()) {
-                        Toast.makeText(this, "请填写完整邮箱与授权码", Toast.LENGTH_SHORT).show();
-                        return;
+                .setPositiveButton("添加账号", null);
+        final AlertDialog accDialog = accBuilder.create();
+        currentAccountDialog = accDialog;
+        accDialog.setOnShowListener(d -> accDialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String provider = sp.getSelectedItem().toString();
+            String u = user.getText().toString().trim();
+            String c = code.getText().toString().trim();
+            if (!u.contains("@") || c.isEmpty()) {
+                Toast.makeText(this, "请填写完整邮箱与授权码", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            for (org.json.JSONObject a : store.getAccounts()) {
+                if (u.equalsIgnoreCase(a.optString("username"))) {
+                    Toast.makeText(this, "该邮箱账号已存在，可用上方「一键同步」更新授权码", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+            }
+            store.addAccount(provider, alias.getText().toString(), u, c, enabled.isChecked());
+            refreshAccountStrip();
+            appendLog("info", "系统", "已添加账号 " + Store.preset(provider)[1] + " " + u);
+            accDialog.dismiss();
+            runTask(() -> engine.syncAllAndLoad());
+        }));
+        accDialog.show();
+    }
+
+    // ---------- 账号统一同步（从电脑免登录导入） ----------
+
+    private void showLanSyncDialog() {
+        final android.app.Dialog dlg = new android.app.Dialog(this);
+        LinearLayout root = vbox();
+        root.setBackground(roundBg("#FFFFFF", 16));
+        root.setPadding(dp(16), dp(14), dp(16), dp(12));
+
+        root.addView(label("从电脑一键同步账号", 17, "#111827", true));
+        TextView sub = label("自动搜索同一 Wi-Fi 下的电脑，把邮箱账号（含授权码）和黑白灰名单搬过来", 11, "#64748B", false);
+        sub.setPadding(0, dp(4), 0, dp(8));
+        root.addView(sub);
+
+        final TextView stTv = label("准备搜索…", 12, "#1D4ED8", false);
+        stTv.setLineSpacing(dp(2), 1f);
+        root.addView(stTv);
+
+        ScrollView sv = new ScrollView(this);
+        final LinearLayout foundBox = vbox();
+        sv.addView(foundBox);
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        svLp.topMargin = dp(8);
+        svLp.bottomMargin = dp(8);
+        root.addView(sv, svLp);
+
+        LinearLayout bar = hbox();
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        Button bAgain = button("重新搜索", "#1D4ED8", "#EFF6FF");
+        Button bClose = button("关闭", "#FFFFFF", "#64748B");
+        bar.addView(bAgain, new LinearLayout.LayoutParams(0, sh(42), 1f));
+        LinearLayout.LayoutParams bcLp = new LinearLayout.LayoutParams(dp(96), sh(42));
+        bcLp.setMarginStart(dp(10));
+        bar.addView(bClose, bcLp);
+        root.addView(bar, lp(ViewGroup.LayoutParams.MATCH_PARENT, sh(46)));
+
+        final SyncSupport.DiscoverySession[] sessRef = new SyncSupport.DiscoverySession[1];
+        final java.util.LinkedHashMap<String, SyncSupport.PcTarget> targets = new java.util.LinkedHashMap<>();
+        final java.util.HashSet<String> shownNames = new java.util.HashSet<>();
+        final boolean[] connecting = new boolean[1];
+
+        Runnable startSearch = new Runnable() {
+            @Override public void run() {
+                if (sessRef[0] != null) sessRef[0].cancel();
+                targets.clear();
+                shownNames.clear();
+                foundBox.removeAllViews();
+                TextView empty = label("正在发送搜索信号，请稍候（通常 1～3 秒出现电脑）…", 12, "#64748B", false);
+                empty.setPadding(dp(4), dp(14), dp(4), dp(14));
+                foundBox.addView(empty);
+                connecting[0] = false;
+                SyncSupport.DiscoverySession sess = new SyncSupport.DiscoverySession(new SyncSupport.DiscoveryListener() {
+                    @Override public void onFound(SyncSupport.PcTarget t) {
+                        ui.post(() -> {
+                            if (destroyed || !dlg.isShowing() || connecting[0]) return;
+                            boolean isNew = !targets.containsKey(t.key());
+                            targets.put(t.key(), t);
+                            if (!isNew || !shownNames.add(t.name)) return;
+                            if (foundBox.getChildCount() == 1 && foundBox.getChildAt(0) instanceof TextView) {
+                                foundBox.removeAllViews();
+                            }
+                            Button card = button("电脑：" + t.name + "\n" + t.addr.getHostAddress() + "   →  点这里同步账号到手机", "#1E3A8A", "#EFF6FF");
+                            card.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                            card.setPadding(dp(14), dp(10), dp(12), dp(10));
+                            LinearLayout.LayoutParams cp = lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                            cp.bottomMargin = dp(8);
+                            foundBox.addView(card, cp);
+                            card.setOnClickListener(v -> connectToPc(t));
+                        });
                     }
-                    for (org.json.JSONObject a : store.getAccounts()) {
-                        if (provider.equals(a.optString("provider")) && u.equalsIgnoreCase(a.optString("username"))) {
-                            Toast.makeText(this, "该账号已存在", Toast.LENGTH_SHORT).show();
-                            return;
+
+                    @Override public void onStatus(String text) {
+                        ui.post(() -> {
+                            if (destroyed || !dlg.isShowing() || connecting[0]) return;
+                            stTv.setText(text);
+                        });
+                    }
+                });
+                sessRef[0] = sess;
+                new Thread(() -> sess.run(20000), "MG-LAN-Discover").start();
+            }
+
+            private void connectToPc(SyncSupport.PcTarget t) {
+                connecting[0] = true;
+                if (sessRef[0] != null) sessRef[0].cancel();
+                stTv.setText("已向电脑「" + t.name + "」发出同步申请…\n\n请马上看电脑屏幕：在弹出的确认框里点击【是】允许发送，手机收到后自动导入。");
+                new Thread(() -> {
+                    try {
+                        org.json.JSONObject bundle = SyncSupport.requestBundleFromPc(t, android.os.Build.MODEL);
+                        SyncSupport.ApplyResult res = SyncSupport.applyBundle(store, bundle);
+                        ui.post(() -> {
+                            if (destroyed) return;
+                            dlg.dismiss();
+                            appendLog("info", "系统", "局域网同步成功：" + res.summary());
+                            refreshAccountStrip();
+                            Toast.makeText(MainActivity.this, "同步成功！" + res.summary() + "，正在自动收信…", Toast.LENGTH_LONG).show();
+                            runTask(() -> engine.syncAllAndLoad());
+                        });
+                    } catch (Exception e) {
+                        String msg = e.getMessage() == null ? e.toString() : e.getMessage();
+                        ui.post(() -> {
+                            if (destroyed || !dlg.isShowing()) return;
+                            connecting[0] = false;
+                            stTv.setText("本次未完成同步");
+                            new AlertDialog.Builder(MainActivity.this)
+                                    .setTitle("同步未完成")
+                                    .setMessage(msg)
+                                    .setPositiveButton("知道了", null)
+                                    .show();
+                        });
+                    }
+                }, "MG-LAN-Request").start();
+            }
+        };
+
+        bAgain.setOnClickListener(v -> startSearch.run());
+        bClose.setOnClickListener(v -> dlg.dismiss());
+        dlg.setOnDismissListener(d -> {
+            if (sessRef[0] != null) sessRef[0].cancel();
+        });
+        dlg.setContentView(root);
+        android.view.Window w = dlg.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        }
+        dlg.show();
+        if (w != null) {
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            w.setLayout((int) (dm.widthPixels * 0.93f), (int) (dm.heightPixels * 0.78f));
+        }
+        startSearch.run();
+    }
+
+    private void importSyncPackage(Uri uri) {
+        Toast.makeText(this, "正在读取同步包…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                java.io.InputStream in = getContentResolver().openInputStream(uri);
+                if (in == null) throw new Exception("无法打开所选文件");
+                byte[] bytes;
+                try (java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream()) {
+                    byte[] buf = new byte[16384];
+                    int n;
+                    int total = 0;
+                    while ((n = in.read(buf)) != -1) {
+                        total += n;
+                        if (total > 20 * 1024 * 1024) throw new Exception("所选文件过大，不是同步包");
+                        bos.write(buf, 0, n);
+                    }
+                    bytes = bos.toByteArray();
+                    in.close();
+                }
+                final org.json.JSONObject bundle = SyncSupport.parseSyncPackage(bytes);
+                ui.post(() -> { if (!destroyed) showSyncBundleConfirm(bundle); });
+            } catch (Exception e) {
+                String msg = e.getMessage() == null ? e.toString() : e.getMessage();
+                ui.post(() -> {
+                    if (destroyed) return;
+                    new AlertDialog.Builder(this)
+                            .setTitle("无法导入这个文件")
+                            .setMessage(msg + "\n\n请确认选的是电脑端【同步到手机】窗口里导出的「账号同步包.zip」原文件（不要选别的压缩包）。\n\n小提示：微信里下载的 zip 可以直接在这里选中；如果文件管理器里看不到，用 LanDrop 把 zip 发到手机 Download 目录再选。")
+                            .setPositiveButton("知道了", null)
+                            .show();
+                });
+            }
+        }, "MG-SyncPkg-Read").start();
+    }
+
+    private void showSyncBundleConfirm(org.json.JSONObject bundle) {
+        StringBuilder sb = new StringBuilder();
+        org.json.JSONArray arr = bundle.optJSONArray("accounts");
+        int count = arr == null ? 0 : arr.length();
+        sb.append("电脑「").append(bundle.optString("device", "")).append("」导出的同步包：\n\n");
+        for (int i = 0; i < count && i < 12; i++) {
+            org.json.JSONObject a = arr.optJSONObject(i);
+            if (a != null) {
+                sb.append("• ").append(a.optString("provider")).append("  ")
+                        .append(a.optString("username")).append("\n");
+            }
+        }
+        if (count > 12) sb.append("…共 ").append(count).append(" 个账号\n");
+        sb.append("\n发件人名单：").append(bundle.optJSONObject("rules") != null ? bundle.optJSONObject("rules").length() : 0).append(" 条\n\n");
+        sb.append("说明：同邮箱已存在的只更新授权码和备注，不会重复添加；手机上原有的其它账号也会保留。");
+
+        new AlertDialog.Builder(this)
+                .setTitle("确认导入账号与名单（共 " + count + " 个账号）")
+                .setMessage(sb.toString())
+                .setNegativeButton("取消", null)
+                .setPositiveButton("导入并自动收信", (d, w) -> {
+                    Toast.makeText(this, "正在导入并连接邮箱…", Toast.LENGTH_SHORT).show();
+                    new Thread(() -> {
+                        try {
+                            SyncSupport.ApplyResult res = SyncSupport.applyBundle(store, bundle);
+                            ui.post(() -> {
+                                if (destroyed) return;
+                                appendLog("info", "系统", "同步包导入成功：" + res.summary());
+                                refreshAccountStrip();
+                                Toast.makeText(this, "导入完成：" + res.summary(), Toast.LENGTH_LONG).show();
+                                runTask(() -> engine.syncAllAndLoad());
+                            });
+                        } catch (Exception e) {
+                            ui.post(() -> {
+                                if (!destroyed) Toast.makeText(this, "导入失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                            });
                         }
-                    }
-                    store.addAccount(provider, alias.getText().toString(), u, c, enabled.isChecked());
-                    refreshAccountStrip();
-                    appendLog("info", "系统", "已添加账号 " + Store.preset(provider)[1] + " " + u);
-                    runTask(() -> engine.syncAllAndLoad());
+                    }, "MG-SyncPkg-Apply").start();
                 })
                 .show();
     }
@@ -1333,6 +1589,10 @@ public class MainActivity extends Activity {
             int added = replyAttUris.size() - addedBefore;
             updateReplyAttSummary();
             Toast.makeText(this, added > 0 ? "已添加 " + added + " 个附件" : "所选附件已在列表中", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (req == REQ_SYNC_PKG) {
+            importSyncPackage(data.getData());
             return;
         }
         Uri uri = data.getData();
