@@ -59,6 +59,8 @@ public class MainActivity extends Activity {
     private Engine engine;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ExecutorService userExecutor = Executors.newSingleThreadExecutor();
+    private volatile boolean syncing = false;
 
     private Map<String, List<Engine.MailItem>> panels = new HashMap<>();
     private int currentPanel = 0;
@@ -183,7 +185,7 @@ public class MainActivity extends Activity {
             renderList();
         }
         if (!store.getAccounts().isEmpty()) {
-            runTask(() -> engine.syncAllAndLoad());
+            runSyncTask(() -> engine.syncAllAndLoad(), false);
         } else {
             appendLog("warn", "系统", "尚未添加邮箱账号，请点击右上角【账号】添加（仅授权码）");
         }
@@ -241,7 +243,7 @@ public class MainActivity extends Activity {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "1.1.8";
+            return "1.1.9";
         }
     }
 
@@ -338,13 +340,13 @@ public class MainActivity extends Activity {
         header.setBackgroundColor(Color.parseColor("#2563EB"));
         header.setPadding(dp(12), 0, dp(8), 0);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = label("四分类管家", 16, "#FFFFFF", true);
+        TextView title = label("管家", 15.5f, "#FFFFFF", true);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
         header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         bNewMail = button("新邮件 0", "#FFFFFF", "#EF4444");
-        bNewMail.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f * fontMul());
-        bNewMail.setPadding(dp(8), 0, dp(8), 0);
+        bNewMail.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f * fontMul());
+        bNewMail.setPadding(dp(6), 0, dp(6), 0);
         bNewMail.setOnClickListener(v -> showNewMailCenterDialog());
         LinearLayout.LayoutParams nmLp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, sh(32));
         nmLp.setMarginStart(dp(4));
@@ -355,15 +357,9 @@ public class MainActivity extends Activity {
         Button bRules = button("名单", "#FFFFFF", "#1D4ED8");
         bRules.setOnClickListener(v -> showRulesDialog());
         Button bRefresh = button("刷新", "#FFFFFF", "#1D4ED8");
-        bRefresh.setOnClickListener(v -> {
-            if (busy) {
-                Toast.makeText(MainActivity.this, "正在同步中，请稍候再点…", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            manualRefreshPending = true;
-            runTask(() -> engine.syncAllAndLoad());
-        });
+        bRefresh.setOnClickListener(v -> runSyncTask(() -> engine.syncAllAndLoad(), true));
         for (Button b : new Button[]{bAcc, bRules, bRefresh}) {
+            b.setPadding(dp(7), 0, dp(7), 0);
             LinearLayout.LayoutParams p = lp(ViewGroup.LayoutParams.WRAP_CONTENT, sh(32));
             p.setMarginStart(dp(5));
             header.addView(b, p);
@@ -872,8 +868,8 @@ public class MainActivity extends Activity {
         btnClear.setEnabled(!busy);
         btnClear.setAlpha(busy ? 0.5f : 1f);
         for (Button b : actionButtons.values()) {
-            b.setEnabled(!busy);
-            b.setAlpha(busy ? 0.5f : 1f);
+            b.setEnabled(true);
+            b.setAlpha(1f);
         }
         if (btnReply != null) {
             btnReply.setEnabled(true);
@@ -1057,16 +1053,40 @@ public class MainActivity extends Activity {
 
     // ---------- 任务与日志 ----------
     private void runTask(Runnable r) {
-        if (busy || destroyed) return;
-        busy = true;
-        setBusy(true);
+        if (destroyed) return;
+        userExecutor.execute(() -> {
+            try {
+                r.run();
+            } catch (Exception e) {
+                if (!destroyed) ui.post(() -> { if (!destroyed) appendLog("error", "系统", "操作异常：" + e.getMessage()); });
+            }
+        });
+    }
+
+    private void runSyncTask(Runnable r, boolean manualRefresh) {
+        if (destroyed) return;
+        if (syncing) {
+            if (manualRefresh) {
+                Toast.makeText(this, "正在检查新邮件，马上就好，请稍等几秒…", Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
+        syncing = true;
+        if (manualRefresh) manualRefreshPending = true;
         executor.execute(() -> {
             try {
                 r.run();
             } catch (Exception e) {
-                if (!destroyed) ui.post(() -> { if (!destroyed) appendLog("error", "系统", "后台任务异常：" + e.getMessage()); });
+                manualRefreshPending = false;
+                if (!destroyed) ui.post(() -> {
+                    if (!destroyed) {
+                        appendLog("error", "系统", "同步异常：" + e.getMessage());
+                        if (manualRefresh) Toast.makeText(this, "同步出错：" + e.getMessage(), Toast.LENGTH_SHORT).show();
+                    }
+                });
             } finally {
-                if (!destroyed) ui.post(() -> { if (!destroyed) setBusy(false); });
+                syncing = false;
+                if (!destroyed) ui.post(() -> { if (!destroyed) progressRow.setVisibility(View.GONE); });
             }
         });
     }
@@ -1102,11 +1122,10 @@ public class MainActivity extends Activity {
         scanRunnable = new Runnable() {
             @Override public void run() {
                 if (destroyed) return;
-                if (!busy && !store.getAccounts().isEmpty()) {
-                    runTask(() -> engine.syncAllAndLoad());
+                if (!syncing && !store.getAccounts().isEmpty()) {
+                    runSyncTask(() -> engine.syncAllAndLoad(), false);
                     scheduleScan();
                 } else {
-                    // 上一轮同步还没结束（busy），10 秒后重试，避免错过一整个检查周期
                     ui.postDelayed(this, 10000L);
                 }
             }
@@ -1786,13 +1805,25 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("确认人工分类")
                 .setMessage("将发件人 " + it.sender + " 加入【" + Classifier.categoryName(category) + "】？\n\n"
-                        + "• 覆盖全局分类记录（全部账号共用）\n• 当前邮件移动到对应文件夹\n• 以后该发件人的新邮件按新分类处理")
+                        + "• 覆盖本机名单记录（本软件全部账号共用）\n• 当前邮件移动到对应文件夹\n• 以后该发件人的新邮件按新分类处理\n（注意：电脑或另一台手机的名单各自独立，需同步后才一致）")
                 .setNegativeButton("取消", null)
-                .setPositiveButton("确定", (d, w) -> runTask(() -> {
-                    boolean ok = engine.manualAction(it, category);
-                    if (ok && customFolder != null) engine.loadCustomFolder(customFolder, accountFilterId);
-                    if (ok) runOnUiThread(() -> Toast.makeText(this, "已加入" + Classifier.categoryName(category), Toast.LENGTH_SHORT).show());
-                }))
+                .setPositiveButton("确定", (d, w) -> {
+                    Toast.makeText(this, "正在加入" + Classifier.categoryName(category) + "…", Toast.LENGTH_SHORT).show();
+                    runTask(() -> {
+                        boolean ok = engine.manualAction(it, category);
+                        if (ok) {
+                            engine.loadPanels();
+                            if (customFolder != null) engine.loadCustomFolder(customFolder, accountFilterId);
+                            runOnUiThread(() -> {
+                                if (!destroyed) Toast.makeText(this, "已加入" + Classifier.categoryName(category) + "，名单和列表已更新", Toast.LENGTH_SHORT).show();
+                            });
+                        } else {
+                            runOnUiThread(() -> {
+                                if (!destroyed) Toast.makeText(this, "加入失败：网络或服务器未响应，请稍后重试（详情见日志）", Toast.LENGTH_LONG).show();
+                            });
+                        }
+                    });
+                })
                 .show();
     }
 
@@ -1927,7 +1958,7 @@ public class MainActivity extends Activity {
             refreshAccountStrip();
             appendLog("info", "系统", "已添加账号 " + Store.preset(provider)[1] + " " + u);
             accDialog.dismiss();
-            runTask(() -> engine.syncAllAndLoad());
+            runSyncTask(() -> engine.syncAllAndLoad(), false);
         }));
         accDialog.show();
     }
@@ -2028,7 +2059,7 @@ public class MainActivity extends Activity {
                             appendLog("info", "系统", "局域网同步成功：" + res.summary());
                             refreshAccountStrip();
                             Toast.makeText(MainActivity.this, "同步成功！" + res.summary() + "，正在自动收信…", Toast.LENGTH_LONG).show();
-                            runTask(() -> engine.syncAllAndLoad());
+                            runSyncTask(() -> engine.syncAllAndLoad(), false);
                         });
                     } catch (Exception e) {
                         String msg = e.getMessage() == null ? e.toString() : e.getMessage();
@@ -2130,7 +2161,7 @@ public class MainActivity extends Activity {
                                 appendLog("info", "系统", "同步包导入成功：" + res.summary());
                                 refreshAccountStrip();
                                 Toast.makeText(this, "导入完成：" + res.summary(), Toast.LENGTH_LONG).show();
-                                runTask(() -> engine.syncAllAndLoad());
+                                runSyncTask(() -> engine.syncAllAndLoad(), false);
                             });
                         } catch (Exception e) {
                             ui.post(() -> {

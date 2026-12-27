@@ -315,6 +315,16 @@ public class ImapClient implements AutoCloseable {
         return null;
     }
 
+    public Mail fetchSummary(String uid) throws IOException {
+        List<Resp> res = command("UID FETCH " + uid + " (BODY.PEEK[HEADER] FLAGS)");
+        for (Resp r : res) {
+            if (r.literal != null && r.literal.length > 0) {
+                return ImapClient.parse(r.literal, uid);
+            }
+        }
+        return null;
+    }
+
     public void moveUid(String uid, String destRaw) throws IOException {
         try {
             command("UID MOVE " + uid + " " + quote(destRaw));
