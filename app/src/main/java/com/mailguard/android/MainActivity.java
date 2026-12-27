@@ -224,9 +224,11 @@ public class MainActivity extends Activity {
     private void updatePermStatusText() {
         if (permStatusText == null) return;
         boolean ok = AlertNotifier.notificationsEnabled(this);
+        String diag = AlertNotifier.getLastBadgeDiag();
         permStatusText.setText((ok ? "系统通知权限：已开启（切后台也能收到通知栏提醒）"
                 : "系统通知权限：未开启（前台弹框和铃声不受影响，建议开启）")
-                + "\n桌面图标数字角标由系统通知驱动；若图标上仍不显示数字，请在手机「设置 → 通知 → 桌面图标角标 / 角标管理」中允许 MailGuard 显示角标。");
+                + "\n桌面角标已适配华为/荣耀、小米/红米、OPPO、vivo、三星等桌面；可用下方「测试桌面角标（3）」立即验证。"
+                + (diag == null || diag.isEmpty() ? "" : "\n角标接口返回：" + diag));
         permStatusText.setTextColor(Color.parseColor(ok ? "#15803D" : "#B45309"));
     }
 
@@ -1463,6 +1465,30 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams bgLp = lp(ViewGroup.LayoutParams.MATCH_PARENT, sh(36));
         bgLp.topMargin = dp(8);
         form.addView(bGrant, bgLp);
+
+        LinearLayout badgeRow = hbox();
+        badgeRow.setPadding(0, dp(8), 0, 0);
+        Button bBadgeTest = button("测试桌面角标（3）", "#6D28D9", "#F3E8FF");
+        bBadgeTest.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12 * fontMul());
+        bBadgeTest.setOnClickListener(v -> {
+            String res = BadgeCompat.setBadge(this, 3);
+            AlertNotifier.setLastBadgeDiag(res);
+            updatePermStatusText();
+            Toast.makeText(this, "已发送角标数字 3，请回桌面看图标", Toast.LENGTH_SHORT).show();
+        });
+        Button bBadgeClear = button("清除角标（0）", "#475569", "#F1F5F9");
+        bBadgeClear.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12 * fontMul());
+        bBadgeClear.setOnClickListener(v -> {
+            String res = BadgeCompat.setBadge(this, 0);
+            AlertNotifier.setLastBadgeDiag(res);
+            updatePermStatusText();
+            Toast.makeText(this, "已清除桌面角标", Toast.LENGTH_SHORT).show();
+        });
+        badgeRow.addView(bBadgeTest, new LinearLayout.LayoutParams(0, sh(36), 1f));
+        LinearLayout.LayoutParams bcLp = new LinearLayout.LayoutParams(0, sh(36), 1f);
+        bcLp.setMarginStart(dp(8));
+        badgeRow.addView(bBadgeClear, bcLp);
+        form.addView(badgeRow);
 
         ScrollView sv = new ScrollView(this);
         sv.addView(form);

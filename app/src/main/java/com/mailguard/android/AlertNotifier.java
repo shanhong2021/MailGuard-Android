@@ -25,6 +25,15 @@ public class AlertNotifier {
     public static final String LEGACY_CHANNEL = "mail_arrival_high";
     private static final int NOTIF_ID = 1001;
     private static MediaPlayer currentMp;
+    private static String lastBadgeDiag = "";
+
+    public static String getLastBadgeDiag() {
+        return lastBadgeDiag;
+    }
+
+    public static void setLastBadgeDiag(String diag) {
+        lastBadgeDiag = diag == null ? "" : diag;
+    }
 
     public static void ensureChannel(Context ctx) {
         try {
@@ -197,8 +206,11 @@ public class AlertNotifier {
             if (count > 0) b.setNumber(count);
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null && nm.areNotificationsEnabled()) {
-                nm.notify(NOTIF_ID, b.build());
+                Notification n = b.build();
+                BadgeCompat.applyMiuiExtras(n, count);
+                nm.notify(NOTIF_ID, n);
             }
+            lastBadgeDiag = BadgeCompat.setBadge(ctx, count);
         } catch (Exception ignored) {
         }
     }
@@ -207,18 +219,23 @@ public class AlertNotifier {
     public static void syncBadge(Context ctx, int unreadCount) {
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm == null || !nm.areNotificationsEnabled()) return;
             boolean active = false;
-            for (StatusBarNotification sbn : nm.getActiveNotifications()) {
-                if (sbn.getId() == NOTIF_ID) {
-                    active = true;
-                    if (unreadCount > 0 && sbn.getNotification() != null
-                            && sbn.getNotification().number == unreadCount) return;
-                    break;
+            if (nm != null && nm.areNotificationsEnabled()) {
+                for (StatusBarNotification sbn : nm.getActiveNotifications()) {
+                    if (sbn.getId() == NOTIF_ID) {
+                        active = true;
+                        if (unreadCount > 0 && sbn.getNotification() != null
+                                && sbn.getNotification().number == unreadCount) {
+                            lastBadgeDiag = BadgeCompat.setBadge(ctx, unreadCount);
+                            return;
+                        }
+                        break;
+                    }
                 }
             }
             if (unreadCount <= 0) {
-                if (active) nm.cancel(NOTIF_ID);
+                if (active && nm != null) nm.cancel(NOTIF_ID);
+                lastBadgeDiag = BadgeCompat.setBadge(ctx, 0);
             } else {
                 postNotification(ctx, null, false, unreadCount);
             }
@@ -230,6 +247,7 @@ public class AlertNotifier {
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) nm.cancel(NOTIF_ID);
+            lastBadgeDiag = BadgeCompat.setBadge(ctx, 0);
         } catch (Exception ignored) {
         }
     }
