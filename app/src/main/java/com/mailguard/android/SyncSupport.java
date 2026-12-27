@@ -407,4 +407,98 @@ public class SyncSupport {
             if (conn != null) conn.disconnect();
         }
     }
+
+    // ---------- 手机 → 电脑：名单主动推送（避免两端名单不一致互相搬回灰箱） ----------
+
+    public static void pushRulesAsync(final Store store, final Engine.Listener listener) {
+        new Thread(() -> {
+            try {
+                String msg = pushRulesToPc(store, 4500L);
+                if (listener != null) listener.onLog("info", "名单同步", msg);
+            } catch (Exception e) {
+                if (listener != null) listener.onLog("warn", "名单同步", "名单推送电脑未完成：" + e.getMessage()
+                        + "（可在「名单」里手动点「同步名单到电脑」重试）");
+            }
+        }, "MG-RulesPush").start();
+    }
+
+    public static String pushRulesToPc(Store store, long discoverMs) throws Exception {
+        Map<String, String> rules = store.getRules();
+        PcTarget target = discoverFirst(discoverMs);
+        if (target == null) throw new Exception("同一 Wi-Fi 下没搜到电脑（电脑端需开着软件且已放行防火墙）");
+        byte[] key = new byte[32];
+        RANDOM.nextBytes(key);
+        byte[] raw = new JSONObject(rules).toString().getBytes(StandardCharsets.UTF_8);
+        byte[] enc = encryptBlob(raw, key);
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL("http://" + target.addr.getHostAddress() + ":" + target.httpPort + "/push_rules");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(120000);
+            conn.setRequestProperty("Content-Type", "application/octet-stream");
+            conn.setRequestProperty("X-MG-Secret", toHex(key));
+            conn.setFixedLengthStreamingMode(enc.length);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(enc);
+            }
+            int code = conn.getResponseCode();
+            if (code == 200) {
+                String resp = new String(readAll(conn.getInputStream()), StandardCharsets.UTF_8);
+                return "已请求电脑同步名单（" + rules.size() + " 条）：" + resp;
+            } else if (code == 403) {
+                throw new Exception("电脑端点了「不允许」或 2 分钟内未确认");
+            } else {
+                throw new Exception("电脑返回错误码 " + code + "，请确认电脑已是 v1.4.4 或更新版本");
+            }
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static PcTarget discoverFirst(long durationMs) {
+        DatagramSocket socket = null;
+        try {
+            socket = new DatagramSocket();
+            socket.setBroadcast(true);
+            socket.setSoTimeout(350);
+            long start = System.currentTimeMillis();
+            while (System.currentTimeMillis() - start < durationMs) {
+                for (InetAddress ip : broadcastAddresses()) {
+                    for (int port : DISCOVERY_PORTS) {
+                        try {
+                            socket.send(new DatagramPacket(DISCOVER_MAGIC, DISCOVER_MAGIC.length, ip, port));
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                long batchEnd = System.currentTimeMillis() + 900;
+                while (System.currentTimeMillis() < batchEnd) {
+                    try {
+                        byte[] buf = new byte[2048];
+                        DatagramPacket p = new DatagramPacket(buf, buf.length);
+                        socket.receive(p);
+                        String text = new String(p.getData(), p.getOffset(), p.getLength(), StandardCharsets.UTF_8).trim();
+                        if (text.startsWith(HERE_PREFIX)) {
+                            String[] parts = text.split("\\|", 3);
+                            if (parts.length >= 3 && p.getAddress() != null) {
+                                int hp = Integer.parseInt(parts[1].trim());
+                                if (hp > 0 && hp < 65536) {
+                                    return new PcTarget(p.getAddress(), hp, parts[2].trim());
+                                }
+                            }
+                        }
+                    } catch (java.net.SocketTimeoutException ignored) {
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (socket != null) try { socket.close(); } catch (Exception ignored) {}
+        }
+        return null;
+    }
 }

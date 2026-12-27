@@ -44,6 +44,32 @@ public class Engine {
     /** 本次启动中已完成首轮基线扫描的账号；首轮历史积压不触发提醒，只提醒之后新到的邮件。 */
     private final java.util.Set<String> baselineDone = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
     private final Map<String, MailItem> summaryCache = new java.util.concurrent.ConcurrentHashMap<>();
+    public volatile int lastManualGathered = 0;
+
+    private static final long RECENT_WINDOW_MS = 20L * 60 * 1000;
+
+    /** 判断邮件是否为最近 20 分钟到达：避免「刚发完信再打开软件」被首轮基线吞掉提醒。 */
+    private static boolean isRecentDate(String dateStr) {
+        if (dateStr == null || dateStr.trim().isEmpty()) return false;
+        String s = dateStr.trim();
+        String[] patterns = {
+                "EEE, dd MMM yyyy HH:mm:ss Z",
+                "EEE, d MMM yyyy HH:mm:ss Z",
+                "dd MMM yyyy HH:mm:ss Z",
+                "EEE, dd MMM yyyy HH:mm:ss z"
+        };
+        for (String p : patterns) {
+            try {
+                java.util.Date d = new java.text.SimpleDateFormat(p, Locale.US).parse(s);
+                if (d != null) {
+                    long diff = System.currentTimeMillis() - d.getTime();
+                    return diff >= -10 * 60 * 1000L && diff <= RECENT_WINDOW_MS;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return false;
+    }
 
     public Engine(Store store, Listener listener) {
         this.store = store;
@@ -252,7 +278,7 @@ public class Engine {
                     else if (Store.CAT_GREY.equals(cat)) { destFolder = Store.FOLDER_GREY; panel = Store.PANELS[2]; }
                     else continue;
                 }
-                if (!isBaseline && arrivalsMap != null) {
+                if ((!isBaseline || isRecentDate(mail.date)) && arrivalsMap != null) {
                     MailItem it = new MailItem();
                     it.key = acc.id + "|" + destFolder + "|" + uid;
                     it.accountId = acc.id;
@@ -337,7 +363,7 @@ public class Engine {
             if (perAcc.containsKey(sig)) {
                 // 收件箱扫描已捕获：用列表里真实的目标箱 UID 覆盖，保证点开能读全文
                 perAcc.put(sig, itemBySig.get(sig));
-            } else if (baseDone && fresh.contains(sig)) {
+            } else if ((baseDone || isRecentDate(itemBySig.get(sig).date)) && fresh.contains(sig)) {
                 // 邮件刚到就被电脑/另一台手机从收件箱搬走：在三箱里首次发现也算新到
                 perAcc.put(sig, itemBySig.get(sig));
             }
@@ -486,36 +512,112 @@ public class Engine {
         JSONObjectAcc acc = JSONObjectAcc.from(o);
         String label = acc.label();
         String sender = Store.norm(item.sender);
-        String oldRule = store.getRule(sender);
-        boolean fromJunk = Store.PANELS[3].equals(item.panel);
-        try (ImapClient client = connect(acc)) {
-            listener.onStatus(acc.id, "online");
-            String dest = destFor(client, targetCategory, acc.provider);
-            if (dest == null) throw new IOException("未找到原生垃圾箱，无法移动（不新建文件夹）");
-            client.select(item.folder);
-            client.moveUid(item.uid, dest);
-            // 仅移动成功后修改名单
-            if (fromJunk && Store.CAT_BLACK.equals(oldRule)) {
-                store.removeRule(sender);
-                listener.onLog("info", label, "先从黑名单移除发件人：" + sender);
-            }
-            store.setRule(sender, targetCategory);
-            store.markUidProcessed(acc.id, item.folder, item.uid);
-            String destName = Store.CAT_WHITE.equals(targetCategory) ? "收件箱"
-                    : Store.CAT_CODE.equals(targetCategory) ? "验证码箱"
-                    : Store.CAT_GREY.equals(targetCategory) ? "灰箱" : client.junkDisplayName(dest);
-            listener.onLog("info", label, "手动操作【加入" + Classifier.shortName(targetCategory) + "】｜" + sender
-                    + "｜名单 " + (oldRule == null ? "无" : oldRule) + " → " + targetCategory + "｜邮件移至 " + destName);
-            return true;
-        } catch (IOException e) {
-            listener.onStatus(acc.id, "offline");
-            listener.onLog("error", label, "手动操作失败，未移动邮件且未修改名单：" + e.getMessage());
-            return false;
-        } catch (Exception e) {
-            listener.onStatus(acc.id, "offline");
-            listener.onLog("error", label, "手动操作异常：" + e.getMessage());
+        if (sender.isEmpty() || !sender.contains("@")) {
+            listener.onLog("error", label, "发件人地址无效，无法加入名单：" + sender);
             return false;
         }
+        String oldRule = store.getRule(sender);
+        boolean fromJunk = Store.PANELS[3].equals(item.panel);
+        int gathered = 0;
+        boolean primaryOk = false;
+
+        // 与电脑端一致：先移动当前邮件，再按发件人全量归拢所有启用账号的 收件箱/码箱/灰箱/原生垃圾箱；
+        // 全部移动成功后才覆盖全局名单，避免网络失败导致「名单改了但邮件没动」。
+        for (JSONObjectAcc a : enabledAccounts()) {
+            boolean primary = a.id.equals(acc.id);
+            try (ImapClient client = connect(a)) {
+                listener.onStatus(a.id, "online");
+                String dest = destFor(client, targetCategory, a.provider);
+                if (dest == null) {
+                    if (primary) throw new IOException("未找到原生垃圾箱，无法移动（不新建文件夹）");
+                    continue;
+                }
+                String destDisp = Store.CAT_WHITE.equals(targetCategory) ? "INBOX"
+                        : Store.CAT_CODE.equals(targetCategory) ? Store.FOLDER_CODE
+                        : Store.CAT_GREY.equals(targetCategory) ? Store.FOLDER_GREY
+                        : client.junkDisplayName(dest);
+                if (primary && item.folder != null && !item.folder.equals(destDisp)) {
+                    client.select(item.folder);
+                    client.moveUid(item.uid, dest);
+                    gathered++;
+                    store.markUidProcessed(acc.id, item.folder, item.uid);
+                    primaryOk = true;
+                } else if (primary) {
+                    primaryOk = true;
+                }
+                List<String> folders = new ArrayList<>();
+                folders.add("INBOX");
+                folders.add(Store.FOLDER_CODE);
+                folders.add(Store.FOLDER_GREY);
+                String junk = client.findJunk(a.provider);
+                if (junk != null) {
+                    String junkDisp = client.junkDisplayName(junk);
+                    if (junkDisp != null && !junkDisp.isEmpty()) folders.add(junkDisp);
+                }
+                if (primary && item.folder != null && !folders.contains(item.folder)) folders.add(item.folder);
+                for (String folder : folders) {
+                    if (folder.equals(destDisp)) continue;
+                    try {
+                        client.select(folder);
+                    } catch (Exception e) {
+                        continue;
+                    }
+                    List<String> uids;
+                    try {
+                        uids = client.searchFrom(sender);
+                    } catch (IOException e) {
+                        continue;
+                    }
+                    for (String uid : uids) {
+                        if (primary && folder.equals(item.folder) && uid.equals(item.uid)) continue;
+                        ImapClient.Mail m;
+                        try {
+                            m = client.fetchSummary(uid);
+                        } catch (Exception e) {
+                            continue;
+                        }
+                        if (m == null || !sender.equals(Store.norm(m.sender))) continue;
+                        try {
+                            client.moveUid(uid, dest);
+                            gathered++;
+                            if ("INBOX".equals(folder)) store.markUidProcessed(a.id, "INBOX", uid);
+                        } catch (IOException e) {
+                            listener.onLog("warn", a.label(), "归拢单封失败（" + folder + " UID " + uid + "）：" + e.getMessage());
+                        }
+                    }
+                }
+            } catch (IOException e) {
+                listener.onStatus(a.id, "offline");
+                if (primary) {
+                    listener.onLog("error", label, "手动操作失败，未移动邮件且未修改名单：" + e.getMessage());
+                    return false;
+                }
+                listener.onLog("warn", a.label(), "归拢跳过：" + e.getMessage());
+            } catch (Exception e) {
+                listener.onStatus(a.id, "offline");
+                if (primary) {
+                    listener.onLog("error", label, "手动操作异常：" + e.getMessage());
+                    return false;
+                }
+                listener.onLog("warn", a.label(), "归拢异常：" + e.getMessage());
+            }
+        }
+        if (!primaryOk) return false;
+
+        if (fromJunk && Store.CAT_BLACK.equals(oldRule)) {
+            store.removeRule(sender);
+            listener.onLog("info", label, "先从黑名单移除发件人：" + sender);
+        }
+        store.setRule(sender, targetCategory);
+        lastManualGathered = gathered;
+        String destName = Store.CAT_WHITE.equals(targetCategory) ? "收件箱"
+                : Store.CAT_CODE.equals(targetCategory) ? "验证码箱"
+                : Store.CAT_GREY.equals(targetCategory) ? "灰箱" : "原生垃圾箱";
+        listener.onLog("info", label, "手动操作【加入" + Classifier.shortName(targetCategory) + "】｜" + sender
+                + "｜名单 " + (oldRule == null ? "无" : oldRule) + " → " + targetCategory
+                + "｜归拢 " + gathered + " 封至 " + destName);
+        SyncSupport.pushRulesAsync(store, listener);
+        return true;
     }
 
     public int deleteSelected(List<MailItem> items, java.util.Set<String> removedKeys) {

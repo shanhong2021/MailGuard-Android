@@ -296,6 +296,20 @@ public class ImapClient implements AutoCloseable {
         return uids;
     }
 
+    /** 按发件人搜索当前文件夹的 UID（IMAP FROM 为子串匹配，调用方需按真实 From 再精确核对）。 */
+    public List<String> searchFrom(String sender) throws IOException {
+        String safe = sender == null ? "" : sender.replace("\\", "").replace("\"", "").trim();
+        List<Resp> res = command("UID SEARCH FROM \"" + safe + "\"");
+        List<String> uids = new ArrayList<>();
+        for (Resp r : res) {
+            if (r.line.startsWith("* SEARCH")) {
+                String[] parts = r.line.substring(8).trim().split("\\s+");
+                for (String p : parts) if (p.matches("\\d+")) uids.add(p);
+            }
+        }
+        return uids;
+    }
+
     /** 只读拉取完整原邮件字节（BODY.PEEK 不改变已读标记），用于回复引用与 Reply-To/Message-ID。 */
     public byte[] fetchRaw(String uid) throws IOException {
         List<Resp> res = command("UID FETCH " + uid + " (BODY.PEEK[])");
@@ -447,7 +461,7 @@ public class ImapClient implements AutoCloseable {
         mail.senderName = name;
         mail.sender = addr.isEmpty() ? "(未知发件人)" : addr;
         mail.subject = subject.isEmpty() ? "(无主题)" : subject;
-        mail.date = date.length() > 32 ? date.substring(0, 32) : date;
+        mail.date = date.length() > 40 ? date.substring(0, 40) : date;
 
         // 提取正文：优先用 ReplySupport 的完整 MIME 解码（正确处理 quoted-printable / base64 / 多部分边界）
         String decoded = ReplySupport.extractPlainBody(raw);

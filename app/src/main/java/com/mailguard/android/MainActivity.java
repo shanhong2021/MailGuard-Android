@@ -243,7 +243,7 @@ public class MainActivity extends Activity {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "1.1.9";
+            return "1.2.0";
         }
     }
 
@@ -1408,7 +1408,11 @@ public class MainActivity extends Activity {
         rg.setOnCheckedChangeListener((group, checkedId) -> store.setInt("notify_scope_v2", checkedId == 102 ? 0 : 1));
         form.addView(rg);
 
-        form.addView(label("最近检查：" + lastCheckSummary + "　当前未读新邮件：" + store.getInt("new_mail_unread", 0) + " 封", 12, "#64748B", false));
+        form.addView(label("最近检查：" + lastCheckSummary
+                + "　未读新邮件：" + store.getInt("new_mail_unread", 0)
+                + " 封　总开关：" + (store.getInt("notify_enabled", 1) == 1 ? "开" : "关")
+                + "　范围：" + (store.getInt("notify_scope_v2", 0) == 0 ? "非黑名单全部" : "仅白+码")
+                + "　间隔：" + store.getInt("interval_sec", 60) + "s", 11.5f, "#64748B", false));
 
         final int[] intervals = {30, 60, 120, 300};
         final String[] intervalNames = {"30 秒", "1 分钟", "2 分钟", "5 分钟"};
@@ -1815,7 +1819,8 @@ public class MainActivity extends Activity {
                             engine.loadPanels();
                             if (customFolder != null) engine.loadCustomFolder(customFolder, accountFilterId);
                             runOnUiThread(() -> {
-                                if (!destroyed) Toast.makeText(this, "已加入" + Classifier.categoryName(category) + "，名单和列表已更新", Toast.LENGTH_SHORT).show();
+                                if (!destroyed) Toast.makeText(this, "已加入" + Classifier.categoryName(category)
+                                        + "，归拢 " + engine.lastManualGathered + " 封，并已推送名单到电脑", Toast.LENGTH_SHORT).show();
                             });
                         } else {
                             runOnUiThread(() -> {
@@ -2227,6 +2232,22 @@ public class MainActivity extends Activity {
                 new String[]{"码箱", "白箱", "黑名单", "灰箱"}));
         cat.setSelection(1);
         form.addView(cat);
+
+        Button bPushRules = button("同步名单到电脑", "#0D9488", "#E6F7F4");
+        bPushRules.setOnClickListener(v -> {
+            Toast.makeText(this, "正在搜索电脑，电脑上弹出确认框时请点「允许」…", Toast.LENGTH_SHORT).show();
+            new Thread(() -> {
+                try {
+                    String r = SyncSupport.pushRulesToPc(store, 6000L);
+                    runOnUiThread(() -> { if (!destroyed) Toast.makeText(this, r, Toast.LENGTH_LONG).show(); });
+                } catch (Exception e) {
+                    runOnUiThread(() -> { if (!destroyed) Toast.makeText(this, "名单推送失败：" + e.getMessage(), Toast.LENGTH_LONG).show(); });
+                }
+            }, "MG-PushRulesUi").start();
+        });
+        LinearLayout.LayoutParams prLp = lp(ViewGroup.LayoutParams.MATCH_PARENT, sh(38));
+        prLp.topMargin = dp(8);
+        form.addView(bPushRules, prLp);
 
         new AlertDialog.Builder(this)
                 .setTitle("全局名单管理（所有账号共用）")
