@@ -167,7 +167,7 @@ public class MainActivity extends Activity {
         });
         AlertNotifier.ensureChannel(this);
 
-        appendLog("info", "系统", "软件已启动，名单与已处理 UID 已从本地加载");
+        appendLog("info", "系统", "软件已启动（v" + appVersionName() + "），名单与已处理 UID 已从本地加载");
         accountFilterId = sRestoreAccFilter;
         sRestoreAccFilter = null;
         refreshAccountStrip();
@@ -235,6 +235,14 @@ public class MainActivity extends Activity {
             try { newMailDialog.dismiss(); } catch (Exception ignored) {}
         }
         super.onDestroy();
+    }
+
+    private String appVersionName() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "1.1.8";
+        }
     }
 
     private int dp(float v) {
@@ -675,7 +683,7 @@ public class MainActivity extends Activity {
         if (logText.getParent() instanceof ViewGroup) ((ViewGroup) logText.getParent()).removeView(logText);
         sv.addView(logText);
         new AlertDialog.Builder(this)
-                .setTitle("运行日志")
+                .setTitle("运行日志（v" + appVersionName() + "）")
                 .setView(sv)
                 .setNeutralButton("清空日志", (d, w) -> logText.setText(""))
                 .setPositiveButton("关闭", null)
@@ -1406,12 +1414,40 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams psLp = lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         psLp.topMargin = dp(10);
         form.addView(permStatusText, psLp);
-        alertVolText = label(AlertNotifier.volumeSummary(this), 12, "#475569", false);
-        form.addView(alertVolText);
         updatePermStatusText();
 
-        LinearLayout btnRow = hbox();
+        Button bGrant = button("开启系统通知权限", "#0D9488", "#E6F7F4");
+        bGrant.setOnClickListener(v -> {
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                try { requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1005); } catch (Exception ignored) {}
+            }
+            AlertNotifier.openNotificationSettings(this);
+            ui.postDelayed(this::updatePermStatusText, 1500);
+        });
+        LinearLayout.LayoutParams bgLp = lp(ViewGroup.LayoutParams.MATCH_PARENT, sh(36));
+        bgLp.topMargin = dp(8);
+        form.addView(bGrant, bgLp);
+
+        ScrollView sv = new ScrollView(this);
+        sv.addView(form);
+
+        // 固定底部操作区：不随上方选项滚动，打开「提醒」就能直接看到
+        LinearLayout container = vbox();
+        container.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout bottomArea = vbox();
+        bottomArea.setPadding(dp(16), dp(4), dp(16), dp(4));
+        alertVolText = label(AlertNotifier.volumeSummary(this), 12, "#475569", false);
+        bottomArea.addView(alertVolText);
+
+        LinearLayout testRow = hbox();
         Button bTest = button("试听铃声", "#FFFFFF", "#2563EB");
+        Button bSim = button("模拟测试", "#FFFFFF", "#7C3AED");
+        Button bVol = button("调大音量", "#B45309", "#FEF3C7");
+        for (Button b : new Button[]{bTest, bSim, bVol}) {
+            b.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f * fontMul());
+            b.setPadding(dp(4), 0, dp(4), 0);
+        }
         bTest.setOnClickListener(v -> {
             store.setInt("notify_sound", 1);
             cbSound.setChecked(true);
@@ -1419,29 +1455,7 @@ public class MainActivity extends Activity {
             if (alertVolText != null) alertVolText.setText(AlertNotifier.volumeSummary(this) + "\n播放结果：" + res);
             Toast.makeText(this, res, Toast.LENGTH_SHORT).show();
         });
-        btnRow.addView(bTest, new LinearLayout.LayoutParams(0, sh(38), 1f));
-        Button bGrant = button("开启系统通知权限", "#0D9488", "#E6F7F4");
-        bGrant.setOnClickListener(v -> {
-            if (android.os.Build.VERSION.SDK_INT >= 33) {
-                try { requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1005); } catch (Exception ignored) {}
-            }
-            // 跳转系统通知设置页方便手动打开
-            try {
-                android.content.Intent it = new android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS);
-                it.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName());
-                startActivity(it);
-            } catch (Exception ignored) {}
-            ui.postDelayed(this::updatePermStatusText, 1500);
-        });
-        LinearLayout.LayoutParams bgLp = new LinearLayout.LayoutParams(0, sh(38), 1f);
-        bgLp.setMarginStart(dp(8));
-        btnRow.addView(bGrant, bgLp);
-        LinearLayout.LayoutParams brLp = lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        brLp.topMargin = dp(10);
-        form.addView(btnRow, brLp);
-
-        LinearLayout testRow = hbox();
-        Button bSim = button("模拟测试提醒", "#7C3AED", "#F3E8FF");
+        final AlertDialog[] dlgRef = new AlertDialog[1];
         bSim.setOnClickListener(v -> {
             store.setInt("notify_enabled", 1);
             cbMaster.setChecked(true);
@@ -1453,11 +1467,9 @@ public class MainActivity extends Activity {
             sample.subject = "这是一封测试提醒邮件，能听到声音说明已生效";
             sample.date = new java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss Z", Locale.US).format(new java.util.Date());
             sample.snippet = "测试正文：声音与弹窗正常。";
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
             handleNewArrivals(new ArrayList<>(Arrays.asList(sample)));
-            if (alertVolText != null) alertVolText.setText(AlertNotifier.volumeSummary(this));
         });
-        testRow.addView(bSim, new LinearLayout.LayoutParams(0, sh(38), 1f));
-        Button bVol = button("调大提醒音量", "#B45309", "#FEF3C7");
         bVol.setOnClickListener(v -> {
             try {
                 android.media.AudioManager am = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
@@ -1468,21 +1480,26 @@ public class MainActivity extends Activity {
             }
             ui.postDelayed(() -> { if (alertVolText != null) alertVolText.setText(AlertNotifier.volumeSummary(this)); }, 800);
         });
-        LinearLayout.LayoutParams bvLp = new LinearLayout.LayoutParams(0, sh(38), 1f);
+        testRow.addView(bTest, new LinearLayout.LayoutParams(0, sh(40), 1f));
+        LinearLayout.LayoutParams simLp = new LinearLayout.LayoutParams(0, sh(40), 1f);
+        simLp.setMarginStart(dp(8));
+        testRow.addView(bSim, simLp);
+        LinearLayout.LayoutParams bvLp = new LinearLayout.LayoutParams(0, sh(40), 1f);
         bvLp.setMarginStart(dp(8));
         testRow.addView(bVol, bvLp);
-        LinearLayout.LayoutParams trLp = lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        trLp.topMargin = dp(8);
-        form.addView(testRow, trLp);
 
-        ScrollView sv = new ScrollView(this);
-        sv.addView(form);
+        LinearLayout.LayoutParams trLp = lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        trLp.topMargin = dp(6);
+        bottomArea.addView(testRow, trLp);
+        container.addView(bottomArea);
+
         AlertDialog d = new AlertDialog.Builder(this)
-                .setTitle("新邮件提醒设置")
-                .setView(sv)
+                .setTitle("新邮件提醒设置（v" + appVersionName() + "）")
+                .setView(container)
                 .setPositiveButton("完成", null)
                 .setOnDismissListener(dlg -> { permStatusText = null; alertVolText = null; refreshAlertButton(); })
                 .show();
+        dlgRef[0] = d;
     }
 
     // ---------- 回复邮件与附件 ----------
