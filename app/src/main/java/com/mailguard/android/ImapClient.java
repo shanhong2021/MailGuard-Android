@@ -119,10 +119,12 @@ public class ImapClient implements AutoCloseable {
         readLine(); // greeting
         try {
             command("LOGIN " + quote(user) + " " + quote(authCode));
+            loginUserUsed = user;
         } catch (IOException firstErr) {
             // Yahoo! JAPAN 部分账号要求仅用 ID（@ 前半段）登录，失败时自动回退一次
             if ("YahooJP".equals(currentProvider) && user != null && user.contains("@")) {
                 command("LOGIN " + quote(user.substring(0, user.indexOf('@'))) + " " + quote(authCode));
+                loginUserUsed = user.substring(0, user.indexOf('@'));
             } else {
                 throw firstErr;
             }
@@ -137,6 +139,7 @@ public class ImapClient implements AutoCloseable {
     }
 
     public String currentProvider = "QQ";
+    public String loginUserUsed = "";
 
     private static String quote(String s) {
         return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
@@ -293,6 +296,15 @@ public class ImapClient implements AutoCloseable {
         return uids;
     }
 
+    /** 只读拉取完整原邮件字节（BODY.PEEK 不改变已读标记），用于回复引用与 Reply-To/Message-ID。 */
+    public byte[] fetchRaw(String uid) throws IOException {
+        List<Resp> res = command("UID FETCH " + uid + " (BODY.PEEK[])");
+        for (Resp r : res) {
+            if (r.literal != null && r.literal.length > 0) return r.literal;
+        }
+        return null;
+    }
+
     public Mail fetchMail(String uid) throws IOException {
         List<Resp> res = command("UID FETCH " + uid + " (BODY.PEEK[] FLAGS)");
         for (Resp r : res) {
@@ -336,7 +348,7 @@ public class ImapClient implements AutoCloseable {
     // ---------- RFC822 / RFC2047 解析 ----------
     private static final Pattern RFC2047 = Pattern.compile("=\\?([^?]+)\\?([BbQq])\\?([^?]*)\\?=");
 
-    private static String decodeHeader(String raw) {
+    public static String decodeHeader(String raw) {
         if (raw == null) return "";
         Matcher m = RFC2047.matcher(raw);
         StringBuilder sb = new StringBuilder();
@@ -377,7 +389,7 @@ public class ImapClient implements AutoCloseable {
         return sb.toString().trim();
     }
 
-    private static String headerValue(String headerText, String name) {
+    public static String headerValue(String headerText, String name) {
         String[] lines = headerText.split("\\r?\\n");
         StringBuilder val = new StringBuilder();
         boolean found = false;

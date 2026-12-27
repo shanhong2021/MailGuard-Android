@@ -3,9 +3,11 @@ package com.mailguard.android;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
+import android.provider.OpenableColumns;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -27,6 +29,8 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.util.ArrayList;
@@ -43,6 +47,7 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     private static final int REQ_EXPORT = 1001;
     private static final int REQ_IMPORT = 1002;
+    private static final int REQ_ATTACH = 1003;
 
     private Store store;
     private Engine engine;
@@ -63,10 +68,18 @@ public class MainActivity extends Activity {
     private LinearLayout tabRow;
     private Button[] tabButtons = new Button[4];
     private TextView panelTitle, panelCount, previewText, logText, statusText;
-    private Button btnClear, btnSelectAll;
+    private Button btnClear, btnSelectAll, btnReply;
     private final Map<String, Button> actionButtons = new HashMap<>();
     private ListView listView;
     private MailAdapter adapter;
+
+    // 回复对话框临时状态（当前窗口旋转不会销毁重建，由 configChanges 保证）
+    private EditText replyToInput, replySubjInput, replyBodyInput;
+    private TextView replyAttSummary;
+    private final List<Uri> replyAttUris = new ArrayList<>();
+    private final List<String> replyAttNames = new ArrayList<>();
+    private final List<Long> replyAttSizes = new ArrayList<>();
+    private ReplySupport.ReplyContext activeReplyCtx;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -265,6 +278,19 @@ public class MainActivity extends Activity {
         bottom.addView(logBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
         root.addView(bottom, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 2f));
 
+        // 固定底部回复栏：放在列表和预览之后，不随邮件列表高度变化被挤出屏幕
+        LinearLayout replyBar = hbox();
+        replyBar.setBackgroundColor(Color.WHITE);
+        replyBar.setPadding(12, 8, 12, 8);
+        replyBar.setGravity(Gravity.CENTER_VERTICAL);
+        btnReply = button("回复选中邮件", "#FFFFFF", "#2563EB");
+        btnReply.setTextSize(14);
+        btnReply.setEnabled(false);
+        btnReply.setOnClickListener(v -> startReplySelected());
+        replyBar.addView(btnReply, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        replyBar.addView(label("  可添加文件附件，自动带原文引用", 10, "#64748B", false));
+        root.addView(replyBar);
+
         statusText = label("准备就绪", 10, "#64748B", false);
         statusText.setBackgroundColor(Color.parseColor("#E8EEF9"));
         statusText.setPadding(12, 6, 12, 6);
@@ -366,6 +392,7 @@ public class MainActivity extends Activity {
         btnSelectAll.setText(checkedKeys.size() == list.size() && !list.isEmpty() ? "取消全选" : "全选");
         btnClear.setEnabled(!busy && (currentPanel == 0 || currentPanel == 2) && !checkedKeys.isEmpty());
         for (Button b : actionButtons.values()) b.setEnabled(!busy && selectedKey != null);
+        if (btnReply != null) btnReply.setEnabled(selectedKey != null);
         adapter.notifyDataSetChanged();
     }
 
@@ -453,6 +480,264 @@ public class MainActivity extends Activity {
                 scheduleScan();
             }
         }, Math.max(15000, store.getInt("interval_sec", 60) * 1000L));
+    }
+
+    // ---------- 回复邮件与附件 ----------
+    private void startReplySelected() {
+        Engine.MailItem it = findSelected();
+        if (it == null) {
+            Toast.makeText(this, "请先在列表中点选一封邮件", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        replyAttUris.clear();
+        replyAttNames.clear();
+        replyAttSizes.clear();
+        activeReplyCtx = null;
+        Toast.makeText(this, "正在读取原邮件，请稍候…", Toast.LENGTH_SHORT).show();
+        // 独立后台线程读取回复上下文，不排队在整库同步任务后面
+        new Thread(() -> {
+            ReplySupport.ReplyContext ctx = null;
+            String err = null;
+            try {
+                ctx = engine.fetchReplyContext(it.accountId, it.folder, it.uid);
+            } catch (Exception e) {
+                err = e.getMessage() == null ? e.toString() : e.getMessage();
+            }
+            final ReplySupport.ReplyContext fCtx = ctx;
+            final String fErr = err;
+            ui.post(() -> {
+                if (!isFinishing()) showReplyDialog(it, fCtx, fErr);
+            });
+        }, "MailGuard-Reply-Fetch").start();
+    }
+
+    private void showReplyDialog(Engine.MailItem it, ReplySupport.ReplyContext ctx, String loadErr) {
+        activeReplyCtx = ctx;
+        org.json.JSONObject accObj = store.getAccount(it.accountId);
+        String accUser = accObj != null ? accObj.optString("username") : "";
+        String fromDisp = ReplySupport.fromAddressFor(it.provider, accUser,
+                ctx != null ? ctx.loginUser : "", ctx != null ? ctx.deliveredTo : "", ctx != null ? ctx.toHeader : "");
+
+        LinearLayout form = vbox();
+        form.setPadding(20, 8, 20, 8);
+        form.addView(label("发件账号：" + it.accountLabel + "   <" + fromDisp + ">", 11, "#64748B", false));
+        form.addView(label("收件人（多个地址用逗号分隔）", 11, "#334155", true));
+        replyToInput = new EditText(this);
+        replyToInput.setSingleLine(true);
+        replyToInput.setText(ctx != null && !ctx.to.isEmpty() ? ctx.to : it.sender);
+        replyToInput.setInputType(android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        form.addView(replyToInput);
+
+        form.addView(label("主题", 11, "#334155", true));
+        replySubjInput = new EditText(this);
+        replySubjInput.setSingleLine(true);
+        replySubjInput.setText(ctx != null && !ctx.subject.isEmpty() ? ctx.subject : ReplySupport.replySubject(it.subject));
+        form.addView(replySubjInput);
+
+        form.addView(label("回复内容（上方直接输入，下方引用原文可删减）", 11, "#334155", true));
+        replyBodyInput = new EditText(this);
+        replyBodyInput.setMinLines(7);
+        replyBodyInput.setGravity(Gravity.TOP | Gravity.START);
+        replyBodyInput.setTextSize(14);
+        String quote = ctx != null
+                ? ReplySupport.formatQuote(ctx.origFrom, ctx.origDate, ctx.origSubject, ctx.body)
+                : ReplySupport.formatQuote(it.senderName.isEmpty() ? it.sender : it.senderName + " <" + it.sender + ">",
+                        it.date, it.subject, it.snippet);
+        replyBodyInput.setText(quote);
+        replyBodyInput.setSelection(0);
+        form.addView(replyBodyInput);
+
+        // 附件管理行
+        LinearLayout attRow = hbox();
+        attRow.setGravity(Gravity.CENTER_VERTICAL);
+        Button bAdd = button("添加文件", "#1D4ED8", "#EFF6FF");
+        bAdd.setOnClickListener(v -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            startActivityForResult(intent, REQ_ATTACH);
+        });
+        Button bClear = button("清空", "#475569", "#F1F5F9");
+        bClear.setOnClickListener(v -> {
+            replyAttUris.clear();
+            replyAttNames.clear();
+            replyAttSizes.clear();
+            updateReplyAttSummary();
+        });
+        attRow.addView(bAdd);
+        attRow.addView(bClear);
+        form.addView(attRow);
+        replyAttSummary = label("", 11, "#64748B", false);
+        replyAttSummary.setPadding(0, 8, 0, 4);
+        replyAttSummary.setOnClickListener(v -> showRemoveAttachmentDialog());
+        form.addView(replyAttSummary);
+        updateReplyAttSummary();
+
+        form.addView(label(loadErr == null
+                ? "发送按钮固定在本窗口右下角；回复会关联原邮件会话。"
+                : "完整引用读取失败（" + loadErr + "），已用现有摘要填充，可直接发送。",
+                10, loadErr == null ? "#2563EB" : "#B45309", false));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(form);
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("回复邮件")
+                .setView(scroll)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("发送回复", null) // 先置 null 防止点击即自动关闭窗口
+                .create();
+        dlg.show();
+        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(
+                v -> performSendReply(it, dlg, ctx));
+    }
+
+    private void updateReplyAttSummary() {
+        if (replyAttSummary == null) return;
+        if (replyAttUris.isEmpty()) {
+            replyAttSummary.setText("未添加附件（支持文档 / 图片 / 压缩包，总大小上限 18MB）");
+            replyAttSummary.setTextColor(Color.parseColor("#64748B"));
+            return;
+        }
+        long total = 0;
+        for (Long s : replyAttSizes) total += s;
+        StringBuilder names = new StringBuilder();
+        for (int i = 0; i < replyAttNames.size() && i < 3; i++) {
+            if (i > 0) names.append("、");
+            names.append(replyAttNames.get(i));
+        }
+        if (replyAttNames.size() > 3) names.append(" 等");
+        boolean over = total > ReplySupport.MAX_ATTACHMENT_BYTES;
+        replyAttSummary.setText("共 " + replyAttNames.size() + " 个附件（约 "
+                + String.format(Locale.US, "%.2f", total / (1024.0 * 1024.0)) + "MB）：" + names
+                + (over ? "\n已超 18MB 上限，请点此处移除部分附件！" : "\n点这里选择移除某个附件"));
+        replyAttSummary.setTextColor(Color.parseColor(over ? "#DC2626" : "#1D4ED8"));
+    }
+
+    private void showRemoveAttachmentDialog() {
+        if (replyAttNames.isEmpty()) {
+            Toast.makeText(this, "尚未添加附件", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String[] items = new String[replyAttNames.size()];
+        for (int i = 0; i < items.length; i++) {
+            long s = replyAttSizes.get(i);
+            items[i] = replyAttNames.get(i) + "  (" + (s / 1024) + " KB)";
+        }
+        final boolean[] checked = new boolean[items.length];
+        new AlertDialog.Builder(this)
+                .setTitle("选择要移除的附件")
+                .setMultiChoiceItems(items, checked, (d, which, isChecked) -> checked[which] = isChecked)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("移除所选", (d, w) -> {
+                    for (int i = items.length - 1; i >= 0; i--) {
+                        if (checked[i]) {
+                            replyAttUris.remove(i);
+                            replyAttNames.remove(i);
+                            replyAttSizes.remove(i);
+                        }
+                    }
+                    updateReplyAttSummary();
+                })
+                .show();
+    }
+
+    private void appendAttachmentUri(Uri uri) {
+        String key = uri.toString();
+        for (Uri u : replyAttUris) if (u.toString().equals(key)) return;
+        String name = null;
+        long size = 0;
+        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                int si = c.getColumnIndex(OpenableColumns.SIZE);
+                if (ni >= 0 && !c.isNull(ni)) name = c.getString(ni);
+                if (si >= 0 && !c.isNull(si)) size = c.getLong(si);
+            }
+        } catch (Exception ignored) {
+        }
+        if (name == null || name.trim().isEmpty()) name = uri.getLastPathSegment() == null ? "附件" : uri.getLastPathSegment();
+        replyAttUris.add(uri);
+        replyAttNames.add(name);
+        replyAttSizes.add(size);
+    }
+
+    private byte[] readAttachmentBytes(Uri uri) throws java.io.IOException {
+        InputStream is = getContentResolver().openInputStream(uri);
+        if (is == null) throw new java.io.IOException("无法读取所选附件文件");
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        byte[] tmp = new byte[65536];
+        int n;
+        try {
+            while ((n = is.read(tmp)) != -1) {
+                if (buf.size() + n > ReplySupport.MAX_ATTACHMENT_BYTES) {
+                    throw new java.io.IOException("单个附件超过 18MB 上限，请压缩或分批发送");
+                }
+                buf.write(tmp, 0, n);
+            }
+        } finally {
+            is.close();
+        }
+        return buf.toByteArray();
+    }
+
+    private void performSendReply(Engine.MailItem it, AlertDialog dlg, ReplySupport.ReplyContext ctx) {
+        final String toText = replyToInput.getText().toString().trim();
+        final String subject = replySubjInput.getText().toString().trim();
+        final String body = replyBodyInput.getText().toString();
+        if (ReplySupport.parseRecipients(toText).isEmpty()) {
+            Toast.makeText(this, "请填写正确的收件人邮箱地址", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        long estimated = 0;
+        for (Long s : replyAttSizes) estimated += s;
+        if (estimated > ReplySupport.MAX_ATTACHMENT_BYTES) {
+            Toast.makeText(this, "附件总大小超过 18MB，请移除部分附件后再发送", Toast.LENGTH_LONG).show();
+            return;
+        }
+        final List<Uri> uris = new ArrayList<>(replyAttUris);
+        final List<String> names = new ArrayList<>(replyAttNames);
+        final Button sendBtn = dlg.getButton(AlertDialog.BUTTON_POSITIVE);
+        sendBtn.setEnabled(false);
+        sendBtn.setText("发送中…");
+        Toast.makeText(this, "正在发送回复（带附件时多等几秒）…", Toast.LENGTH_SHORT).show();
+
+        new Thread(() -> {
+            try {
+                List<ReplySupport.Attachment> atts = new ArrayList<>();
+                long total = 0;
+                for (int i = 0; i < uris.size(); i++) {
+                    byte[] data = readAttachmentBytes(uris.get(i));
+                    total += data.length;
+                    if (total > ReplySupport.MAX_ATTACHMENT_BYTES) {
+                        throw new java.io.IOException("附件总大小超过 18MB 上限，请分批发送或先压缩");
+                    }
+                    String mime = getContentResolver().getType(uris.get(i));
+                    atts.add(new ReplySupport.Attachment(names.get(i), mime, data));
+                }
+                ReplySupport.validateAttachmentSizes(atts);
+                final String fromAddr = engine.sendReply(it.accountId, toText, subject, body, ctx, atts);
+                ui.post(() -> {
+                    if (!dlg.isShowing()) return;
+                    appendLog("info", it.accountLabel, "已回复邮件给 " + toText + "（发件箱：" + fromAddr + "）");
+                    Toast.makeText(this, "已从 " + fromAddr + " 发送回复", Toast.LENGTH_LONG).show();
+                    dlg.dismiss();
+                });
+            } catch (Exception e) {
+                final String err = e.getMessage() == null ? e.toString() : e.getMessage();
+                ui.post(() -> {
+                    if (!dlg.isShowing()) return;
+                    sendBtn.setEnabled(true);
+                    sendBtn.setText("发送回复");
+                    appendLog("error", it.accountLabel, "回复发送失败：" + err);
+                    new AlertDialog.Builder(this)
+                            .setTitle("回复发送失败（正文和附件已保留）")
+                            .setMessage(err)
+                            .setPositiveButton("知道了", null)
+                            .show();
+                });
+            }
+        }, "MailGuard-Reply-Send").start();
     }
 
     // ---------- 手动操作 ----------
@@ -686,7 +971,24 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        if (res != Activity.RESULT_OK || data == null || data.getData() == null) return;
+        if (res != Activity.RESULT_OK || data == null) return;
+        if (req != REQ_ATTACH && data.getData() == null) return;
+        if (req == REQ_ATTACH) {
+            int addedBefore = replyAttUris.size();
+            if (data.getClipData() != null) {
+                int count = data.getClipData().getItemCount();
+                for (int i = 0; i < count; i++) {
+                    Uri u = data.getClipData().getItemAt(i).getUri();
+                    if (u != null) appendAttachmentUri(u);
+                }
+            } else if (data.getData() != null) {
+                appendAttachmentUri(data.getData());
+            }
+            int added = replyAttUris.size() - addedBefore;
+            updateReplyAttSummary();
+            Toast.makeText(this, added > 0 ? "已添加 " + added + " 个附件" : "所选附件已在列表中", Toast.LENGTH_SHORT).show();
+            return;
+        }
         Uri uri = data.getData();
         try {
             if (req == REQ_EXPORT) {

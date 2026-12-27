@@ -324,4 +324,43 @@ public class Engine {
         }
         return deleted;
     }
+
+    // ---------- 回复邮件（含文件附件） ----------
+    /** 只读拉取原邮件回复信息（BODY.PEEK 不改已读状态），失败抛出带中文信息的 IOException。 */
+    public ReplySupport.ReplyContext fetchReplyContext(String accountId, String folder, String uid) throws IOException {
+        org.json.JSONObject o = store.getAccount(accountId);
+        if (o == null) throw new IOException("找不到发件账号（可能已被删除）");
+        JSONObjectAcc acc = JSONObjectAcc.from(o);
+        try (ImapClient client = connect(acc)) {
+            listener.onStatus(acc.id, "online");
+            client.select(folder);
+            byte[] raw = client.fetchRaw(uid);
+            if (raw == null || raw.length == 0) throw new IOException("原邮件已不存在或已被移动");
+            ReplySupport.ReplyContext ctx = ReplySupport.parseReplyContext(raw, "", "", "", "", "");
+            ctx.loginUser = client.loginUserUsed != null ? client.loginUserUsed : "";
+            return ctx;
+        }
+    }
+
+    /** 通过账号自带 SMTP（复用授权码/密码）发送回复与附件，返回实际发件人地址。 */
+    public String sendReply(String accountId, String toText, String subject, String fullBody,
+                            ReplySupport.ReplyContext orig, List<ReplySupport.Attachment> attachments) throws IOException {
+        org.json.JSONObject o = store.getAccount(accountId);
+        if (o == null) throw new IOException("找不到发件账号（可能已被删除）");
+        JSONObjectAcc acc = JSONObjectAcc.from(o);
+        ReplySupport.ReplyContext ctx = orig != null ? orig : new ReplySupport.ReplyContext();
+        String loginUser = ctx.loginUser == null ? "" : ctx.loginUser;
+        String fromAddr = ReplySupport.fromAddressFor(acc.provider, acc.username, loginUser, ctx.deliveredTo, ctx.toHeader);
+        byte[] mime = ReplySupport.buildMimeMessage(fromAddr, toText, subject, fullBody, ctx, attachments);
+        List<String> recips = ReplySupport.parseRecipients(toText);
+        List<String> candidates = ReplySupport.smtpLoginCandidates(acc.provider, acc.username, fromAddr, loginUser);
+        String host = "Gmail".equals(acc.provider) ? "smtp.gmail.com"
+                : "YahooJP".equals(acc.provider) ? "smtp.mail.yahoo.co.jp" : "smtp.qq.com";
+        int timeout = Math.max(store.getInt("timeout", 12), 20);
+        SmtpSender.send(host, 465, acc.authCode, candidates, fromAddr, recips, mime, timeout);
+        listener.onLog("info", acc.label(), "已回复邮件给 " + String.join(", ", recips)
+                + "（主题：" + ReplySupport.replySubject(subject) + (attachments != null && !attachments.isEmpty()
+                ? "，附件 " + attachments.size() + " 个" : "") + "）");
+        return fromAddr;
+    }
 }
