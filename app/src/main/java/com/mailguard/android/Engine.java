@@ -393,8 +393,8 @@ public class Engine {
         }
     }
 
-    public int deleteSelected(List<MailItem> items) {
-        Map<String, List<MailItem>> groups = new HashMap<>();
+    public int deleteSelected(List<MailItem> items, java.util.Set<String> removedKeys) {
+        Map<String, List<MailItem>> groups = new java.util.LinkedHashMap<>();
         for (MailItem it : items) {
             groups.computeIfAbsent(it.accountId + "|" + it.folder, k -> new ArrayList<>()).add(it);
         }
@@ -407,18 +407,20 @@ public class Engine {
             try (ImapClient client = connect(acc)) {
                 listener.onStatus(acc.id, "online");
                 client.select(first.folder);
+                int groupDeleted = 0;
                 for (MailItem it : group) {
                     try {
                         client.deleteUid(it.uid);
                     } catch (IOException e) {
-                        listener.onStatus(acc.id, "offline");
-                        listener.onLog("error", acc.label(), "删除邮件失败：" + e.getMessage());
-                        return deleted;
+                        listener.onLog("error", acc.label(), "删除邮件失败（UID " + it.uid + "）：" + e.getMessage());
+                        continue;
                     }
                     store.unmarkUidProcessed(acc.id, it.folder, it.uid);
+                    if (removedKeys != null) removedKeys.add(it.key);
                     deleted++;
+                    groupDeleted++;
                 }
-                listener.onLog("warn", acc.label(), "手动永久清除 " + group.size() + " 封邮件（" + first.folder + "）");
+                listener.onLog("warn", acc.label(), "手动永久删除 " + groupDeleted + "/" + group.size() + " 封邮件（" + first.folder + "）");
             } catch (IOException e) {
                 listener.onStatus(acc.id, "offline");
                 listener.onLog("error", acc.label(), "删除邮件失败：" + e.getMessage());

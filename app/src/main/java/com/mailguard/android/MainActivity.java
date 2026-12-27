@@ -356,12 +356,7 @@ public class MainActivity extends Activity {
             if (check) for (Engine.MailItem it : currentItems()) checkedKeys.add(it.key);
             renderList();
         });
-        btnClear = button("删除所选", "#DC2626", "#FEE2E2");
-        btnClear.setOnClickListener(v -> onDeleteSelected());
         toolTop.addView(btnSelectAll, lp(ViewGroup.LayoutParams.WRAP_CONTENT, sh(32)));
-        LinearLayout.LayoutParams bcLp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, sh(32));
-        bcLp.setMarginStart(dp(6));
-        toolTop.addView(btnClear, bcLp);
         toolbar.addView(toolTop, lp(ViewGroup.LayoutParams.MATCH_PARENT, sh(36)));
 
         actionRow = hbox();
@@ -369,6 +364,7 @@ public class MainActivity extends Activity {
         for (String cat : new String[]{Store.CAT_WHITE, Store.CAT_GREY, Store.CAT_BLACK, Store.CAT_CODE}) {
             String[] st = styleFor(cat);
             Button b = button(actionLabel(cat), st[0], st[1]);
+            b.setPadding(dp(4), 0, dp(4), 0);
             b.setOnClickListener(v -> onManualAction(cat));
             actionButtons.put(cat, b);
             LinearLayout.LayoutParams ap = lp(0, sh(38));
@@ -376,6 +372,13 @@ public class MainActivity extends Activity {
             if (actionRow.getChildCount() > 0) ap.setMarginStart(dp(6));
             actionRow.addView(b, ap);
         }
+        btnClear = button("删除", "#DC2626", "#FEE2E2");
+        btnClear.setPadding(dp(4), 0, dp(4), 0);
+        btnClear.setOnClickListener(v -> onDeleteSelected());
+        LinearLayout.LayoutParams bcLp = lp(0, sh(38));
+        bcLp.weight = 1f;
+        bcLp.setMarginStart(dp(6));
+        actionRow.addView(btnClear, bcLp);
         toolbar.addView(actionRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, sh(44)));
         root.addView(toolbar, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -726,7 +729,7 @@ public class MainActivity extends Activity {
         String[] allowed = panelButtons(panel);
         for (Button b : actionButtons.values()) b.setVisibility(View.GONE);
         for (String c : allowed) actionButtons.get(c).setVisibility(View.VISIBLE);
-        btnClear.setVisibility(idx == 0 || idx == 2 ? View.VISIBLE : View.GONE);
+        btnClear.setVisibility(customFolder != null ? View.GONE : View.VISIBLE);
         renderList();
     }
 
@@ -769,7 +772,7 @@ public class MainActivity extends Activity {
                 tabButtons[i].setTypeface(null, Typeface.NORMAL);
             }
         }
-        btnClear.setVisibility(customFolder != null ? View.GONE : ((currentPanel == 0 || currentPanel == 2) ? View.VISIBLE : View.GONE));
+        btnClear.setVisibility(customFolder != null ? View.GONE : View.VISIBLE);
         btnSelectAll.setText(checkedKeys.size() == list.size() && !list.isEmpty() ? "取消全选" : "全选");
         btnClear.setEnabled(!busy);
         btnClear.setAlpha(busy ? 0.5f : 1f);
@@ -1304,21 +1307,34 @@ public class MainActivity extends Activity {
     }
 
     private void onDeleteSelected() {
-        if (currentPanel != 0 && currentPanel != 2) return;
+        if (customFolder != null) return;
         List<Engine.MailItem> chosen = new ArrayList<>();
         for (Engine.MailItem it : currentItems()) if (checkedKeys.contains(it.key)) chosen.add(it);
         if (chosen.isEmpty()) {
-            Toast.makeText(this, "请先勾选邮件", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "请先勾选要删除的邮件（点邮件左侧的方框）", Toast.LENGTH_SHORT).show();
             return;
         }
+        final String panelKey = Store.PANELS[currentPanel];
         new AlertDialog.Builder(this)
                 .setTitle("⚠️ 永久删除二次确认")
                 .setMessage("即将永久删除 " + chosen.size() + " 封邮件，无法恢复！确定继续吗？")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("永久删除", (d, w) -> runTask(() -> {
-                    int n = engine.deleteSelected(chosen);
-                    checkedKeys.clear();
-                    runOnUiThread(() -> Toast.makeText(this, "已清除 " + n + " 封", Toast.LENGTH_SHORT).show());
+                    java.util.Set<String> removed = new java.util.HashSet<>();
+                    int n = engine.deleteSelected(chosen, removed);
+                    checkedKeys.removeAll(removed);
+                    runOnUiThread(() -> {
+                        List<Engine.MailItem> cur = panels.get(panelKey);
+                        if (cur != null) {
+                            List<Engine.MailItem> kept = new ArrayList<>();
+                            for (Engine.MailItem it : cur) if (!removed.contains(it.key)) kept.add(it);
+                            panels.put(panelKey, kept);
+                        }
+                        if (removed.contains(selectedKey)) selectedKey = null;
+                        refreshTabs();
+                        renderList();
+                        Toast.makeText(MainActivity.this, "已删除 " + n + " 封" + (n < chosen.size() ? "（部分失败请看日志）" : ""), Toast.LENGTH_LONG).show();
+                    });
                 }))
                 .show();
     }
