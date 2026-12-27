@@ -6,12 +6,16 @@ import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.provider.OpenableColumns;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.SpannableString;
 import android.text.TextUtils;
+import android.text.style.ForegroundColorSpan;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -66,9 +70,12 @@ public class MainActivity extends Activity {
     private LinearLayout progressRow;
     private LinearLayout accountStrip;
     private LinearLayout tabRow;
+    private LinearLayout actionRow;
     private Button[] tabButtons = new Button[4];
-    private TextView panelTitle, panelCount, previewText, logText, statusText;
+    private TextView panelTitle, panelCount, logText, statusText;
     private Button btnClear, btnSelectAll, btnReply;
+    private String lastLogMsg = null;
+    private final Map<String, ReplySupport.ReplyContext> bodyCache = new HashMap<>();
     private final Map<String, Button> actionButtons = new HashMap<>();
     private ListView listView;
     private MailAdapter adapter;
@@ -127,6 +134,21 @@ public class MainActivity extends Activity {
     }
 
     // ---------- 界面 ----------
+    private int dp(float v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private LinearLayout.LayoutParams lp(int w, int h) {
+        return new LinearLayout.LayoutParams(w, h);
+    }
+
+    private GradientDrawable roundBg(String color, float radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(Color.parseColor(color));
+        g.setCornerRadius(dp(radiusDp));
+        return g;
+    }
+
     private LinearLayout vbox() {
         LinearLayout l = new LinearLayout(this);
         l.setOrientation(LinearLayout.VERTICAL);
@@ -139,10 +161,11 @@ public class MainActivity extends Activity {
         return l;
     }
 
-    private TextView label(String text, int sizeSp, String color, boolean bold) {
+    private TextView label(String text, float sizeDp, String color, boolean bold) {
         TextView t = new TextView(this);
         t.setText(text);
-        t.setTextSize(sizeSp);
+        // 用 DIP 固定显示尺寸，避免系统字体调得很大时把按钮和列表撑爆
+        t.setTextSize(TypedValue.COMPLEX_UNIT_DIP, sizeDp);
         t.setTextColor(Color.parseColor(color));
         if (bold) t.setTypeface(null, Typeface.BOLD);
         return t;
@@ -151,150 +174,201 @@ public class MainActivity extends Activity {
     private Button button(String text, String fg, String bg) {
         Button b = new Button(this);
         b.setText(text);
-        b.setTextSize(12);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12);
         b.setTextColor(Color.parseColor(fg));
-        b.setBackgroundColor(Color.parseColor(bg));
-        b.setPadding(16, 8, 16, 8);
+        b.setBackgroundTintList(null);
+        b.setBackground(roundBg(bg, 6));
+        b.setStateListAnimator(null);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setPadding(dp(10), 0, dp(10), 0);
+        b.setIncludeFontPadding(false);
+        b.setSingleLine(true);
+        b.setEllipsize(TextUtils.TruncateAt.END);
+        b.setGravity(Gravity.CENTER);
         b.setAllCaps(false);
+        b.setLineSpacing(0, 1.0f);
         return b;
     }
 
+    private static String actionLabel(String cat) {
+        switch (cat) {
+            case Store.CAT_WHITE: return "加入白名单";
+            case Store.CAT_BLACK: return "加入黑名单";
+            case Store.CAT_CODE: return "加入码箱";
+            default: return "加入灰箱";
+        }
+    }
+
+    private static String shortTabName(int idx) {
+        return new String[]{"码箱", "白箱", "灰箱", "垃圾箱"}[idx];
+    }
+
     private void buildUi() {
+        getWindow().setStatusBarColor(Color.parseColor("#1D4ED8"));
         LinearLayout root = vbox();
         root.setBackgroundColor(Color.parseColor("#F3F6FB"));
         setContentView(root);
 
-        // 顶部栏
+        // 1. 顶栏：单行紧凑（固定 48dp 高）
         LinearLayout header = hbox();
         header.setBackgroundColor(Color.parseColor("#2563EB"));
-        header.setPadding(16, 12, 12, 12);
+        header.setPadding(dp(12), 0, dp(8), 0);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout titleBox = vbox();
-        titleBox.addView(label("✉ 邮件四分类管家", 17, "#FFFFFF", true));
-        titleBox.addView(label("验证码 > 白名单 > 黑名单 > 灰名单 · 只自动识别验证码", 10, "#DBEAFE", false));
-        header.addView(titleBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView title = label("邮件四分类管家", 16, "#FFFFFF", true);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Button bAcc = button("账号", "#FFFFFF", "#1D4ED8");
         bAcc.setOnClickListener(v -> showAccountDialog());
         Button bRules = button("名单", "#FFFFFF", "#1D4ED8");
         bRules.setOnClickListener(v -> showRulesDialog());
         Button bRefresh = button("刷新", "#FFFFFF", "#1D4ED8");
         bRefresh.setOnClickListener(v -> runTask(() -> engine.syncAllAndLoad()));
-        header.addView(bAcc);
-        header.addView(bRules);
-        header.addView(bRefresh);
-        root.addView(header);
+        for (Button b : new Button[]{bAcc, bRules, bRefresh}) {
+            LinearLayout.LayoutParams p = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+            p.setMarginStart(dp(6));
+            header.addView(b, p);
+        }
+        root.addView(header, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
 
-        // 同步进度
+        // 2. 同步进度（仅同步时显示）
         progressRow = hbox();
-        progressRow.setPadding(16, 6, 16, 2);
+        progressRow.setPadding(dp(10), dp(2), dp(10), dp(2));
         progressRow.setGravity(Gravity.CENTER_VERTICAL);
         progressText = label("", 11, "#1D4ED8", false);
+        progressText.setSingleLine(true);
+        progressText.setEllipsize(TextUtils.TruncateAt.END);
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressRow.addView(progressText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        progressRow.addView(progressBar, new LinearLayout.LayoutParams(120, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams pbLp = lp(dp(90), ViewGroup.LayoutParams.WRAP_CONTENT);
+        pbLp.setMarginStart(dp(8));
+        progressRow.addView(progressBar, pbLp);
         progressRow.setVisibility(View.GONE);
         root.addView(progressRow);
 
-        // 账号状态
+        // 3. 账号状态胶囊行：横向可滑，高度固定一行
         HorizontalScrollView accScroll = new HorizontalScrollView(this);
-        accScroll.setBackgroundColor(Color.parseColor("#FAFBFE"));
+        accScroll.setHorizontalScrollBarEnabled(false);
+        accScroll.setBackgroundColor(Color.parseColor("#F8FAFC"));
         accountStrip = hbox();
-        accountStrip.setPadding(12, 6, 12, 6);
+        accountStrip.setPadding(dp(8), 0, dp(8), 0);
+        accountStrip.setGravity(Gravity.CENTER_VERTICAL);
         accScroll.addView(accountStrip);
-        root.addView(accScroll);
+        root.addView(accScroll, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)));
 
-        // 四个面板标签
-        HorizontalScrollView tabScroll = new HorizontalScrollView(this);
-        tabScroll.setBackgroundColor(Color.WHITE);
+        // 4. 四个面板标签：等宽一行，无需横滑
         tabRow = hbox();
-        tabRow.setPadding(10, 6, 10, 6);
+        tabRow.setBackgroundColor(Color.WHITE);
+        tabRow.setPadding(dp(6), dp(4), dp(6), dp(4));
+        tabRow.setGravity(Gravity.CENTER_VERTICAL);
         for (int i = 0; i < 4; i++) {
-            Button b = button(Store.PANEL_NAMES[i], "#4B5563", "#F3F6FB");
+            Button b = button(shortTabName(i) + " 0", "#4B5563", "#F3F4F6");
             final int idx = i;
             b.setOnClickListener(v -> switchPanel(idx));
             tabButtons[i] = b;
-            tabRow.addView(b);
+            LinearLayout.LayoutParams tp = lp(0, dp(34));
+            tp.weight = 1f;
+            if (i > 0) tp.setMarginStart(dp(6));
+            tabRow.addView(b, tp);
         }
-        tabScroll.addView(tabRow);
-        root.addView(tabScroll);
+        root.addView(tabRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
 
-        // 操作栏
-        LinearLayout toolbar = hbox();
-        toolbar.setPadding(12, 8, 12, 6);
-        toolbar.setGravity(Gravity.CENTER_VERTICAL);
-        panelTitle = label("码箱", 15, "#111827", true);
-        panelCount = label("0 封", 11, "#64748B", false);
-        toolbar.addView(panelTitle);
-        toolbar.addView(panelCount);
-        for (String cat : new String[]{Store.CAT_WHITE, Store.CAT_GREY, Store.CAT_BLACK, Store.CAT_CODE}) {
-            String[] st = styleFor(cat);
-            Button b = button("加入" + Classifier.shortName(cat), st[0], st[1]);
-            b.setOnClickListener(v -> onManualAction(cat));
-            actionButtons.put(cat, b);
-            toolbar.addView(b);
-        }
-        btnSelectAll = new Button(this);
-        btnSelectAll.setText("全选");
-        btnSelectAll.setTextSize(11);
-        btnSelectAll.setBackgroundColor(Color.TRANSPARENT);
-        btnSelectAll.setTextColor(Color.parseColor("#475569"));
+        // 5. 工具栏：第一行标题/数量/全选/删除，第二行三个分类按钮（各 1/3 宽）
+        LinearLayout toolbar = vbox();
+        toolbar.setBackgroundColor(Color.WHITE);
+        toolbar.setPadding(dp(10), dp(2), dp(10), dp(6));
+
+        LinearLayout toolTop = hbox();
+        toolTop.setGravity(Gravity.CENTER_VERTICAL);
+        panelTitle = label("码箱", 14, "#111827", true);
+        panelCount = label("0 封", 12, "#64748B", false);
+        LinearLayout.LayoutParams pcLp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pcLp.setMarginStart(dp(6));
+        toolTop.addView(panelTitle);
+        toolTop.addView(panelCount, pcLp);
+        View spacer = new View(this);
+        toolTop.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+        btnSelectAll = button("全选", "#2563EB", "#EFF6FF");
         btnSelectAll.setOnClickListener(v -> {
             boolean check = checkedKeys.size() < currentItems().size();
             checkedKeys.clear();
             if (check) for (Engine.MailItem it : currentItems()) checkedKeys.add(it.key);
             renderList();
         });
-        btnClear = button("清除选中", "#FFFFFF", "#DC2626");
+        btnClear = button("删除所选", "#DC2626", "#FEE2E2");
         btnClear.setOnClickListener(v -> onDeleteSelected());
-        toolbar.addView(btnSelectAll);
-        toolbar.addView(btnClear);
-        root.addView(toolbar);
+        toolTop.addView(btnSelectAll, lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
+        LinearLayout.LayoutParams bcLp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+        bcLp.setMarginStart(dp(6));
+        toolTop.addView(btnClear, bcLp);
+        toolbar.addView(toolTop, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(34)));
 
-        // 邮件列表
+        actionRow = hbox();
+        actionRow.setGravity(Gravity.CENTER_VERTICAL);
+        for (String cat : new String[]{Store.CAT_WHITE, Store.CAT_GREY, Store.CAT_BLACK, Store.CAT_CODE}) {
+            String[] st = styleFor(cat);
+            Button b = button(actionLabel(cat), st[0], st[1]);
+            b.setOnClickListener(v -> onManualAction(cat));
+            actionButtons.put(cat, b);
+            LinearLayout.LayoutParams ap = lp(0, dp(34));
+            ap.weight = 1f;
+            if (actionRow.getChildCount() > 0) ap.setMarginStart(dp(6));
+            actionRow.addView(b, ap);
+        }
+        toolbar.addView(actionRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
+        root.addView(toolbar, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 6. 邮件列表：占满所有剩余空间（不再与预览/日志挤分高度）
         listView = new ListView(this);
         listView.setBackgroundColor(Color.WHITE);
-        listView.setDividerHeight(1);
+        listView.setDivider(new android.graphics.drawable.ColorDrawable(Color.parseColor("#E5E7EB")));
+        listView.setDividerHeight(dp(1));
         adapter = new MailAdapter();
         listView.setAdapter(adapter);
-        root.addView(listView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 3f));
+        root.addView(listView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // 预览 + 日志
-        LinearLayout bottom = hbox();
-        LinearLayout previewBox = vbox();
-        previewBox.setBackgroundColor(Color.WHITE);
-        previewBox.addView(label("邮件预览（简短正文）", 12, "#334155", true));
-        previewText = label("选中一封邮件后在此显示发件人、主题与正文摘要…", 11, "#64748B", false);
-        ScrollView pvScroll = new ScrollView(this);
-        pvScroll.addView(previewText);
-        previewBox.addView(pvScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        LinearLayout logBox = vbox();
-        logBox.setBackgroundColor(Color.WHITE);
-        logBox.addView(label("运行日志", 12, "#334155", true));
-        logText = label("", 10, "#334155", false);
-        ScrollView logScroll = new ScrollView(this);
-        logScroll.addView(logText);
-        logBox.addView(logScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        bottom.addView(previewBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-        bottom.addView(logBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-        root.addView(bottom, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 2f));
-
-        // 固定底部回复栏：放在列表和预览之后，不随邮件列表高度变化被挤出屏幕
+        // 7. 底部固定回复栏 + 日志入口
         LinearLayout replyBar = hbox();
         replyBar.setBackgroundColor(Color.WHITE);
-        replyBar.setPadding(12, 8, 12, 8);
+        replyBar.setPadding(dp(10), dp(6), dp(10), dp(6));
         replyBar.setGravity(Gravity.CENTER_VERTICAL);
         btnReply = button("回复选中邮件", "#FFFFFF", "#2563EB");
-        btnReply.setTextSize(14);
-        btnReply.setEnabled(false);
+        btnReply.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
         btnReply.setOnClickListener(v -> startReplySelected());
-        replyBar.addView(btnReply, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        replyBar.addView(label("  可添加文件附件，自动带原文引用", 10, "#64748B", false));
-        root.addView(replyBar);
+        replyBar.addView(btnReply, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        Button bLog = button("日志", "#334155", "#EEF2F7");
+        bLog.setOnClickListener(v -> showLogDialog());
+        LinearLayout.LayoutParams blLp = lp(dp(60), dp(40));
+        blLp.setMarginStart(dp(8));
+        replyBar.addView(bLog, blLp);
+        root.addView(replyBar, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+
+        logText = label("", 11, "#334155", false);
+        logText.setTextIsSelectable(true);
+        logText.setPadding(dp(12), dp(6), dp(12), dp(6));
 
         statusText = label("准备就绪", 10, "#64748B", false);
         statusText.setBackgroundColor(Color.parseColor("#E8EEF9"));
-        statusText.setPadding(12, 6, 12, 6);
-        root.addView(statusText);
+        statusText.setSingleLine(true);
+        statusText.setEllipsize(TextUtils.TruncateAt.END);
+        statusText.setGravity(Gravity.CENTER_VERTICAL);
+        statusText.setPadding(dp(10), 0, dp(10), 0);
+        root.addView(statusText, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(24)));
+    }
+
+    private void showLogDialog() {
+        ScrollView sv = new ScrollView(this);
+        if (logText.getParent() instanceof ViewGroup) ((ViewGroup) logText.getParent()).removeView(logText);
+        sv.addView(logText);
+        new AlertDialog.Builder(this)
+                .setTitle("运行日志")
+                .setView(sv)
+                .setNeutralButton("清空日志", (d, w) -> logText.setText(""))
+                .setPositiveButton("关闭", null)
+                .show();
     }
 
     private static String[] styleFor(String cat) {
@@ -320,6 +394,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshAccountStrip() {
+        if (accountStrip == null || statusText == null) return;
         accountStrip.removeAllViews();
         List<org.json.JSONObject> accounts = store.getAccounts();
         for (org.json.JSONObject a : accounts) {
@@ -327,38 +402,48 @@ public class MainActivity extends Activity {
             int shade = Store.shadeIndex(accounts, acc.id);
             String[] st = providerStyle(acc.provider, shade);
             LinearLayout chip = hbox();
-            chip.setBackgroundColor(Color.parseColor(st[1]));
-            chip.setPadding(8, 4, 8, 4);
-            chip.addView(label("● " + acc.label(), 11, st[0], true));
-            boolean enabled = acc.enabled;
-            chip.addView(label(enabled ? "在线" : "停用", 10, enabled ? "#10B981" : "#94A3B8", false));
-            if (enabled) {
-                Button re = button("重连", "#475569", "#FFFFFF");
-                re.setTextSize(9);
+            chip.setBackground(roundBg(st[1], 14));
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            chip.setPadding(dp(10), 0, dp(4), 0);
+            TextView name = label("● " + acc.label() + " " + (acc.enabled ? "在线" : "停用"), 11, st[0], true);
+            name.setSingleLine(true);
+            chip.addView(name);
+            if (acc.enabled) {
+                TextView re = label("重连", 10, "#1D4ED8", true);
+                re.setGravity(Gravity.CENTER);
+                re.setPadding(dp(8), 0, dp(8), 0);
+                re.setBackground(roundBg("#FFFFFF", 10));
                 re.setOnClickListener(v -> runTask(() -> engine.rescanAccount(acc.id)));
-                chip.addView(re);
+                LinearLayout.LayoutParams reLp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(22));
+                reLp.setMarginStart(dp(8));
+                chip.addView(re, reLp);
             }
-            accountStrip.addView(chip);
-            accountStrip.addView(label("  ", 10, "#FFFFFF", false));
+            LinearLayout.LayoutParams clp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28));
+            clp.setMarginEnd(dp(6));
+            accountStrip.addView(chip, clp);
         }
-        int online = 0, total = 0;
-        for (org.json.JSONObject a : accounts) {
-            if (a.optBoolean("enabled", true)) total++;
-        }
-        statusText.setText("账号 " + online + "/" + total + " 已连接 · 数据目录：" + store.dataDir());
+        updateStatusLine();
+    }
+
+    private void updateStatusLine() {
+        if (statusText == null) return;
+        int total = store.getAccounts().size();
+        String base = total == 0 ? "尚未添加账号，点左上角「账号」添加" : ("已配置 " + total + " 个邮箱账号 · 点邮件看全文");
+        statusText.setText(lastLogMsg == null ? base : (base + " | " + lastLogMsg));
     }
 
     private void switchPanel(int idx) {
         currentPanel = idx;
         checkedKeys.clear();
         selectedKey = null;
-        previewText.setText("选中一封邮件后在此显示发件人、主题与正文摘要…");
         String panel = Store.PANELS[idx];
         for (int i = 0; i < 4; i++) {
-            tabButtons[i].setBackgroundColor(Color.parseColor(i == idx ? "#E5EEFF" : "#F3F6FB"));
-            tabButtons[i].setTextColor(Color.parseColor(i == idx ? "#1D4ED8" : "#4B5563"));
+            boolean sel = i == idx;
+            tabButtons[i].setBackground(roundBg(sel ? "#2563EB" : "#F3F4F6", 7));
+            tabButtons[i].setTextColor(Color.parseColor(sel ? "#FFFFFF" : "#4B5563"));
+            tabButtons[i].setTypeface(null, sel ? Typeface.BOLD : Typeface.NORMAL);
         }
-        panelTitle.setText(Store.PANEL_NAMES[idx]);
+        panelTitle.setText(Store.PANEL_NAMES[idx].replace("查看", ""));
         String[] allowed = panelButtons(panel);
         for (Button b : actionButtons.values()) b.setVisibility(View.GONE);
         for (String c : allowed) actionButtons.get(c).setVisibility(View.VISIBLE);
@@ -382,7 +467,7 @@ public class MainActivity extends Activity {
     private void refreshTabs() {
         for (int i = 0; i < 4; i++) {
             List<Engine.MailItem> list = panels.getOrDefault(Store.PANELS[i], new ArrayList<>());
-            tabButtons[i].setText(Store.PANEL_NAMES[i] + " " + list.size());
+            tabButtons[i].setText(shortTabName(i) + " " + list.size());
         }
     }
 
@@ -390,10 +475,28 @@ public class MainActivity extends Activity {
         List<Engine.MailItem> list = currentItems();
         panelCount.setText(list.size() + " 封");
         btnSelectAll.setText(checkedKeys.size() == list.size() && !list.isEmpty() ? "取消全选" : "全选");
-        btnClear.setEnabled(!busy && (currentPanel == 0 || currentPanel == 2) && !checkedKeys.isEmpty());
-        for (Button b : actionButtons.values()) b.setEnabled(!busy && selectedKey != null);
-        if (btnReply != null) btnReply.setEnabled(selectedKey != null);
+        btnClear.setEnabled(!busy);
+        btnClear.setAlpha(busy ? 0.5f : 1f);
+        for (Button b : actionButtons.values()) {
+            b.setEnabled(!busy);
+            b.setAlpha(busy ? 0.5f : 1f);
+        }
+        if (btnReply != null) {
+            btnReply.setEnabled(true);
+            btnReply.setAlpha(selectedKey != null ? 1f : 0.85f);
+        }
         adapter.notifyDataSetChanged();
+    }
+
+    private static String shortDate(String raw) {
+        if (raw == null) return "";
+        String t = raw.trim();
+        int comma = t.indexOf(", ");
+        if (comma >= 0 && comma <= 4) t = t.substring(comma + 2);
+        int gmt = t.indexOf(" GMT");
+        if (gmt > 0) t = t.substring(0, gmt);
+        if (t.length() >= 19 && t.charAt(16) == ':') t = t.substring(0, 16);
+        return t;
     }
 
     private class MailAdapter extends BaseAdapter {
@@ -403,35 +506,157 @@ public class MainActivity extends Activity {
         @Override public View getView(int i, View convertView, ViewGroup parent) {
             Engine.MailItem it = currentItems().get(i);
             LinearLayout row = hbox();
-            row.setPadding(8, 8, 8, 8);
-            row.setBackgroundColor(Color.parseColor(it.key.equals(selectedKey) ? "#EAF2FF" : (i % 2 == 0 ? "#FFFFFF" : "#FAFBFE")));
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(10), dp(8), dp(8), dp(8));
+            row.setBackgroundColor(Color.parseColor(it.key.equals(selectedKey) ? "#E0ECFF" : (i % 2 == 0 ? "#FFFFFF" : "#F8FAFC")));
+
             CheckBox chk = new CheckBox(MainActivity.this);
+            chk.setMinWidth(0);
+            chk.setMinimumWidth(0);
+            chk.setPadding(0, 0, 0, 0);
+            chk.setOnCheckedChangeListener(null);
             chk.setChecked(checkedKeys.contains(it.key));
             chk.setOnCheckedChangeListener((b, c) -> {
                 if (c) checkedKeys.add(it.key); else checkedKeys.remove(it.key);
                 renderList();
             });
-            row.addView(chk);
+            row.addView(chk, lp(dp(34), dp(48)));
+
             LinearLayout body = vbox();
             String[] st = providerStyle(it.provider, it.shade);
             String tag = "QQ".equals(it.provider) ? "QQ" : "Gmail".equals(it.provider) ? "Gmail" : "YahooJP";
-            body.addView(label(tag + " " + it.accountLabel + "   " + (it.senderName.isEmpty() ? it.sender : it.senderName + " <" + it.sender + ">"),
-                    10, st[0], true));
-            body.addView(label(it.subject, 12, "#1F2937", false));
-            body.addView(label(it.date + "  " + it.snippet, 9, "#94A3B8", false));
+            String senderTxt = it.senderName == null || it.senderName.isEmpty() ? it.sender : it.senderName;
+            TextView l1 = label(tag + "·" + it.accountLabel + "  " + senderTxt, 11, st[0], true);
+            l1.setSingleLine(true);
+            l1.setEllipsize(TextUtils.TruncateAt.END);
+            TextView l2 = label(it.subject == null || it.subject.isEmpty() ? "（无主题）" : it.subject, 14, "#111827", false);
+            l2.setSingleLine(true);
+            l2.setEllipsize(TextUtils.TruncateAt.END);
+            String snip = it.snippet == null ? "" : it.snippet.replace('\n', ' ').trim();
+            String l3txt = shortDate(it.date) + (snip.isEmpty() ? "" : "  " + snip);
+            TextView l3 = label(l3txt, 11, "#6B7280", false);
+            l3.setSingleLine(true);
+            l3.setEllipsize(TextUtils.TruncateAt.END);
+            body.addView(l1);
+            LinearLayout.LayoutParams l2p = lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            l2p.topMargin = dp(2);
+            body.addView(l2, l2p);
+            LinearLayout.LayoutParams l3p = lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            l3p.topMargin = dp(2);
+            body.addView(l3, l3p);
             row.addView(body, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            row.setOnClickListener(v -> {
-                selectedKey = it.key;
-                StringBuilder sb = new StringBuilder();
-                sb.append(it.subject).append("\n")
-                  .append("账号：").append(it.accountLabel).append("   ").append(it.folder).append("\n")
-                  .append("发件人：").append(it.sender).append("\n")
-                  .append("时间：").append(it.date).append("\n\n")
-                  .append(it.snippet.isEmpty() ? "（无正文内容）" : it.snippet);
-                previewText.setText(sb.toString());
-                renderList();
-            });
+
+            TextView arrow = label("›", 18, "#94A3B8", false);
+            arrow.setGravity(Gravity.CENTER);
+            row.addView(arrow, lp(dp(20), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            row.setOnClickListener(v -> openMailDetail(it));
             return row;
+        }
+    }
+
+    // 点开邮件：弹出大字全文阅读窗，底部固定回复与分类按钮
+    private void openMailDetail(Engine.MailItem it) {
+        selectedKey = it.key;
+        renderList();
+
+        LinearLayout content = vbox();
+        content.setPadding(dp(14), dp(6), dp(14), dp(8));
+        TextView subj = label(it.subject == null || it.subject.isEmpty() ? "（无主题）" : it.subject, 16, "#111827", true);
+        subj.setSingleLine(false);
+        content.addView(subj);
+
+        String fromTxt = it.senderName == null || it.senderName.isEmpty() ? it.sender : (it.senderName + " <" + it.sender + ">");
+        TextView meta = label("发件人：" + fromTxt + "\n账号：" + it.accountLabel + "（" + it.folder + "）\n时间：" + it.date,
+                11, "#64748B", false);
+        meta.setLineSpacing(dp(2), 1f);
+        meta.setPadding(0, dp(6), 0, dp(10));
+        content.addView(meta);
+
+        final TextView bodyView = label("", 14, "#1F2937", false);
+        bodyView.setTextIsSelectable(true);
+        bodyView.setLineSpacing(dp(3), 1.05f);
+        ReplySupport.ReplyContext cached = bodyCache.get(it.key);
+        if (cached != null) {
+            bodyView.setText(cached.body == null || cached.body.isEmpty() ? (it.snippet + "\n") : cached.body);
+        } else {
+            bodyView.setText((it.snippet == null || it.snippet.isEmpty() ? "" : it.snippet + "\n\n") + "正在加载完整正文…");
+        }
+        content.addView(bodyView);
+
+        ScrollView sv = new ScrollView(this);
+        sv.addView(content);
+        int scrollPx = (int) (getResources().getDisplayMetrics().heightPixels * 0.36f);
+
+        LinearLayout container = vbox();
+        container.addView(sv, lp(ViewGroup.LayoutParams.MATCH_PARENT, scrollPx));
+
+        // 底部固定按钮区：不受正文长短影响，永远可点
+        LinearLayout catRow = hbox();
+        catRow.setPadding(dp(12), dp(4), dp(12), dp(2));
+        catRow.setGravity(Gravity.CENTER_VERTICAL);
+        final AlertDialog[] dlgRef = new AlertDialog[1];
+        for (String cat : panelButtons(it.panel)) {
+            String[] st = styleFor(cat);
+            Button cb = button(actionLabel(cat), st[0], st[1]);
+            cb.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11);
+            cb.setPadding(dp(2), 0, dp(2), 0);
+            cb.setOnClickListener(v -> {
+                if (dlgRef[0] != null) dlgRef[0].dismiss();
+                selectedKey = it.key;
+                onManualActionFor(it, cat);
+            });
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(0, dp(38));
+            cp.weight = 1f;
+            if (catRow.getChildCount() > 0) cp.setMarginStart(dp(6));
+            catRow.addView(cb, cp);
+        }
+        container.addView(catRow);
+
+        LinearLayout btnRow = hbox();
+        btnRow.setPadding(dp(12), dp(4), dp(12), dp(8));
+        btnRow.setGravity(Gravity.CENTER_VERTICAL);
+        Button bReply = button("回复此邮件", "#FFFFFF", "#2563EB");
+        bReply.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+        bReply.setOnClickListener(v -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            startReplyForItem(it);
+        });
+        Button bClose = button("关闭", "#334155", "#EEF2F7");
+        bClose.setOnClickListener(v -> { if (dlgRef[0] != null) dlgRef[0].dismiss(); });
+        btnRow.addView(bReply, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        LinearLayout.LayoutParams bcLp = lp(dp(68), dp(42));
+        bcLp.setMarginStart(dp(8));
+        btnRow.addView(bClose, bcLp);
+        container.addView(btnRow);
+
+        AlertDialog dlg = new AlertDialog.Builder(this).setView(container).create();
+        dlgRef[0] = dlg;
+        dlg.show();
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+
+        if (cached == null) {
+            new Thread(() -> {
+                ReplySupport.ReplyContext ctx = null;
+                String err = null;
+                try {
+                    ctx = engine.fetchReplyContext(it.accountId, it.folder, it.uid);
+                    if (ctx != null) bodyCache.put(it.key, ctx);
+                } catch (Exception e) {
+                    err = e.getMessage() == null ? e.toString() : e.getMessage();
+                }
+                final String fBody = ctx != null && ctx.body != null && !ctx.body.isEmpty() ? ctx.body : null;
+                final String fErr = err;
+                ui.post(() -> {
+                    if (dlg.isShowing()) {
+                        if (fBody != null) bodyView.setText(fBody);
+                        else bodyView.setText((it.snippet == null || it.snippet.isEmpty() ? "" : it.snippet + "\n\n")
+                                + "（完整正文加载失败：" + (fErr == null ? "正文为空" : fErr) + "）");
+                    }
+                });
+            }, "MailGuard-Read-Full").start();
         }
     }
 
@@ -459,18 +684,20 @@ public class MainActivity extends Activity {
     }
 
     private void appendLog(String level, String label, String msg) {
+        if (logText == null) return;
         int color = "error".equals(level) ? Color.parseColor("#DC2626")
                 : "warn".equals(level) ? Color.parseColor("#B45309") : Color.parseColor("#334155");
-        TextView line = new TextView(this);
-        line.setText("[" + label + "] " + msg);
-        line.setTextColor(color);
-        line.setTextSize(10);
-        logText.append(line.getText() + "\n");
+        String line = "[" + label + "] " + msg;
+        SpannableString sp = new SpannableString(line + "\n");
+        sp.setSpan(new ForegroundColorSpan(color), 0, line.length(), 0);
+        logText.append(sp);
         if (logText.getLineCount() > 400) {
             String all = logText.getText().toString();
             int idx = all.indexOf('\n', all.length() / 2);
             if (idx > 0) logText.setText(all.substring(idx + 1));
         }
+        lastLogMsg = line;
+        updateStatusLine();
     }
 
     private void scheduleScan() {
@@ -486,13 +713,22 @@ public class MainActivity extends Activity {
     private void startReplySelected() {
         Engine.MailItem it = findSelected();
         if (it == null) {
-            Toast.makeText(this, "请先在列表中点选一封邮件", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "请先点击列表中的一封邮件（也可直接点「回复此邮件」）", Toast.LENGTH_SHORT).show();
             return;
         }
+        startReplyForItem(it);
+    }
+
+    private void startReplyForItem(Engine.MailItem it) {
         replyAttUris.clear();
         replyAttNames.clear();
         replyAttSizes.clear();
         activeReplyCtx = null;
+        ReplySupport.ReplyContext cached = bodyCache.get(it.key);
+        if (cached != null) {
+            showReplyDialog(it, cached, null);
+            return;
+        }
         Toast.makeText(this, "正在读取原邮件，请稍候…", Toast.LENGTH_SHORT).show();
         // 独立后台线程读取回复上下文，不排队在整库同步任务后面
         new Thread(() -> {
@@ -500,6 +736,7 @@ public class MainActivity extends Activity {
             String err = null;
             try {
                 ctx = engine.fetchReplyContext(it.accountId, it.folder, it.uid);
+                if (ctx != null) bodyCache.put(it.key, ctx);
             } catch (Exception e) {
                 err = e.getMessage() == null ? e.toString() : e.getMessage();
             }
@@ -538,7 +775,7 @@ public class MainActivity extends Activity {
         replyBodyInput = new EditText(this);
         replyBodyInput.setMinLines(7);
         replyBodyInput.setGravity(Gravity.TOP | Gravity.START);
-        replyBodyInput.setTextSize(14);
+        replyBodyInput.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
         String quote = ctx != null
                 ? ReplySupport.formatQuote(ctx.origFrom, ctx.origDate, ctx.origSubject, ctx.body)
                 : ReplySupport.formatQuote(it.senderName.isEmpty() ? it.sender : it.senderName + " <" + it.sender + ">",
@@ -743,7 +980,14 @@ public class MainActivity extends Activity {
     // ---------- 手动操作 ----------
     private void onManualAction(String category) {
         Engine.MailItem it = findSelected();
-        if (it == null) return;
+        if (it == null) {
+            Toast.makeText(this, "请先点击列表中的一封邮件（弹出详情后再点分类也可以）", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        onManualActionFor(it, category);
+    }
+
+    private void onManualActionFor(Engine.MailItem it, String category) {
         new AlertDialog.Builder(this)
                 .setTitle("确认人工分类")
                 .setMessage("将发件人 " + it.sender + " 加入【" + Classifier.categoryName(category) + "】？\n\n"
