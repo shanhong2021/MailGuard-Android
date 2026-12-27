@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Locale;
 
 /** 多账号扫描、面板加载、人工分类、批量清除。所有网络操作在后台线程执行。 */
 public class Engine {
@@ -14,6 +15,7 @@ public class Engine {
         void onStatus(String accountId, String state);
         void onPanels(Map<String, List<MailItem>> panels);
         void onBusy(boolean busy);
+        default void onCustomFolder(String folderName, List<MailItem> items) {}
     }
 
     public static class MailItem {
@@ -251,6 +253,106 @@ public class Engine {
             it.snippet = mail.snippet;
             result.get(panel).add(it);
         }
+    }
+
+    /** 判断是否为邮箱里用户自建/规则分流的自定义文件夹（排除收件箱、四箱目录、垃圾箱、发件箱等系统目录）。 */
+    public static boolean isCustomFolderName(ImapClient client, String name, String junkDisplay) {
+        if (name == null) return false;
+        String trimmed = name.trim();
+        String low = trimmed.toLowerCase(Locale.ROOT);
+        if (low.isEmpty()) return false;
+        if ("inbox".equals(low) || Store.FOLDER_CODE.equals(trimmed) || Store.FOLDER_GREY.equals(trimmed)) return false;
+        if (junkDisplay != null && junkDisplay.equals(trimmed)) return false;
+        if (low.equals("[gmail]") || low.startsWith("[gmail]/")) return false;
+        java.util.Set<String> excluded = new java.util.HashSet<>(java.util.Arrays.asList(
+                "sent", "sent messages", "draft", "drafts", "trash", "deleted",
+                "deleted messages", "bulk mail", "junk", "spam", "junk email", "迷惑メール",
+                "垃圾邮件", "垃圾箱", "已发送", "发件箱", "发件箱", "草稿", "草稿箱", "已删除", "回收站",
+                "outbox", "ゴミ箱", "下書き", "送信済み", "sent mail", "inbox"
+        ));
+        if (excluded.contains(low)) return false;
+        return true;
+    }
+
+    /** 获取各账号下的自定义文件夹列表。onlyAccountId 为 null 时获取全部启用账号。 */
+    public Map<String, List<String>> listCustomFoldersByAccount(String onlyAccountId) {
+        Map<String, List<String>> out = new java.util.LinkedHashMap<>();
+        List<JSONObjectAcc> accounts = enabledAccounts();
+        for (JSONObjectAcc acc : accounts) {
+            if (onlyAccountId != null && !onlyAccountId.equals(acc.id)) continue;
+            try (ImapClient client = connect(acc)) {
+                listener.onStatus(acc.id, "online");
+                String junkRaw = client.findJunk(acc.provider);
+                String junkDisp = junkRaw == null ? null : client.junkDisplayName(junkRaw);
+                List<String> names = new ArrayList<>();
+                for (String disp : client.getFolders().keySet()) {
+                    if (isCustomFolderName(client, disp, junkDisp) && !names.contains(disp)) names.add(disp);
+                }
+                java.util.Collections.sort(names);
+                out.put(acc.id, names);
+            } catch (Exception e) {
+                listener.onStatus(acc.id, "offline");
+                listener.onLog("warn", acc.label(), "获取自定义文件夹列表失败：" + e.getMessage());
+                out.put(acc.id, new ArrayList<>());
+            }
+        }
+        return out;
+    }
+
+    /** 只读加载自定义文件夹邮件（不改动服务器分类、不自动移动邮件），结果回调 onCustomFolder。 */
+    public void loadCustomFolder(String folderName, String onlyAccountId) {
+        List<MailItem> merged = new ArrayList<>();
+        List<JSONObjectAcc> accounts = enabledAccounts();
+        Map<String, List<MailItem>> perAccPrev = new HashMap<>();
+        List<org.json.JSONObject> all = store.getAccounts();
+        for (JSONObjectAcc acc : accounts) {
+            if (onlyAccountId != null && !onlyAccountId.equals(acc.id)) continue;
+            listener.onProgress(1, 1, "正在读取文件夹【" + folderName + "】" + acc.label() + " …");
+            List<MailItem> fresh = new ArrayList<>();
+            boolean ok = false;
+            try (ImapClient client = connect(acc)) {
+                listener.onStatus(acc.id, "online");
+                String actual = null;
+                for (String k : client.getFolders().keySet()) {
+                    if (k.equals(folderName)) { actual = k; break; }
+                    if (actual == null && k.equalsIgnoreCase(folderName)) actual = k;
+                }
+                if (actual != null) {
+                    client.select(actual);
+                    List<String> uids = client.searchUids();
+                    int cap = 300;
+                    int start = Math.max(0, uids.size() - cap);
+                    int shade = Store.shadeIndex(all, acc.id);
+                    for (int i = uids.size() - 1; i >= start; i--) {  // 最新的排在最上面
+                        String uid = uids.get(i);
+                        ImapClient.Mail mail = client.fetchMail(uid);
+                        if (mail == null) continue;
+                        MailItem it = new MailItem();
+                        it.key = acc.id + "|" + actual + "|" + uid;
+                        it.accountId = acc.id;
+                        it.accountLabel = acc.label();
+                        it.provider = acc.provider;
+                        it.shade = shade;
+                        it.panel = "custom";
+                        it.folder = actual;
+                        it.uid = uid;
+                        it.sender = mail.sender;
+                        it.senderName = mail.senderName;
+                        it.subject = mail.subject;
+                        it.date = mail.date;
+                        it.snippet = mail.snippet;
+                        fresh.add(it);
+                    }
+                }
+                ok = true;  // 该账号没有同名文件夹也视为成功，返回空列表
+            } catch (Exception e) {
+                listener.onStatus(acc.id, "offline");
+                listener.onLog("warn", acc.label(), "读取文件夹【" + folderName + "】失败：" + e.getMessage());
+            }
+            if (ok) merged.addAll(fresh);
+            else merged.addAll(perAccPrev.getOrDefault(acc.id, new ArrayList<>()));
+        }
+        listener.onCustomFolder(folderName, merged);
     }
 
     public boolean manualAction(MailItem item, String targetCategory) {

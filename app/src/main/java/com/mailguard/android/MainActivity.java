@@ -70,6 +70,13 @@ public class MainActivity extends Activity {
     private android.view.ScaleGestureDetector scaleDetector;
     private static int sRestorePanel = -1;
     private static String sRestoreKey = null;
+    private static String sRestoreAccFilter = null;
+    private static String sRestoreFolder = null;
+    private String accountFilterId = null;      // null = 全部账号
+    private String customFolder = null;         // null = 四箱视图；非空 = 正在查看自定义文件夹
+    private List<Engine.MailItem> customFolderItems = new ArrayList<>();
+    private boolean customLoading = false;
+    private int customReqToken = 0;
 
     private TextView progressText;
     private ProgressBar progressBar;
@@ -79,7 +86,7 @@ public class MainActivity extends Activity {
     private LinearLayout actionRow;
     private Button[] tabButtons = new Button[4];
     private TextView panelTitle, panelCount, logText, statusText;
-    private Button btnClear, btnSelectAll, btnReply;
+    private Button btnClear, btnSelectAll, btnReply, btnFolder;
     private String lastLogMsg = null;
     private final Map<String, ReplySupport.ReplyContext> bodyCache = new HashMap<>();
     private final Map<String, Button> actionButtons = new HashMap<>();
@@ -126,13 +133,27 @@ public class MainActivity extends Activity {
             @Override public void onBusy(boolean b) {
                 ui.post(() -> setBusy(b));
             }
+            @Override public void onCustomFolder(String folderName, List<Engine.MailItem> data) {
+                ui.post(() -> {
+                    if (destroyed || folderName == null || !folderName.equals(customFolder)) return;
+                    customFolderItems = data;
+                    customLoading = false;
+                    refreshAccountStrip();
+                    renderList();
+                });
+            }
         });
 
         appendLog("info", "系统", "软件已启动，名单与已处理 UID 已从本地加载");
+        accountFilterId = sRestoreAccFilter;
+        sRestoreAccFilter = null;
         refreshAccountStrip();
         int initialPanel = sRestorePanel >= 0 ? sRestorePanel : 0;
         sRestorePanel = -1;
         switchPanel(initialPanel);
+        String initFolder = sRestoreFolder;
+        sRestoreFolder = null;
+        if (initFolder != null) openCustomFolder(initFolder);
         if (sRestoreKey != null) {
             selectedKey = sRestoreKey;
             sRestoreKey = null;
@@ -320,6 +341,14 @@ public class MainActivity extends Activity {
         toolTop.addView(panelCount, pcLp);
         View spacer = new View(this);
         toolTop.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+        btnFolder = button("自定义文件夹", "#0D9488", "#E6F7F4");
+        btnFolder.setOnClickListener(v -> {
+            if (customFolder != null) switchPanel(currentPanel);
+            else showFolderDialog();
+        });
+        LinearLayout.LayoutParams bfFolderLp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, sh(32));
+        bfFolderLp.setMarginEnd(dp(6));
+        toolTop.addView(btnFolder, bfFolderLp);
         btnSelectAll = button("全选", "#2563EB", "#EFF6FF");
         btnSelectAll.setOnClickListener(v -> {
             boolean check = checkedKeys.size() < currentItems().size();
@@ -416,6 +445,10 @@ public class MainActivity extends Activity {
                         if (targetPct != store.getInt("ui_font_pct", 115)) {
                             store.setInt("ui_font_pct", targetPct);
                             sRestorePanel = currentPanel;
+                    sRestoreAccFilter = accountFilterId;
+                    sRestoreFolder = customFolder;
+                            sRestoreAccFilter = accountFilterId;
+                            sRestoreFolder = customFolder;
                             sRestoreKey = selectedKey;
                             recreate();
                         }
@@ -449,12 +482,102 @@ public class MainActivity extends Activity {
                 .setSingleChoiceItems(labels, checked, (d, which) -> {
                     store.setInt("ui_font_pct", vals[which]);
                     sRestorePanel = currentPanel;
+                    sRestoreAccFilter = accountFilterId;
+                    sRestoreFolder = customFolder;
                     sRestoreKey = selectedKey;
                     d.dismiss();
                     recreate();
                 })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    private void showFolderDialog() {
+        Toast.makeText(this, "正在获取自定义文件夹列表…", Toast.LENGTH_SHORT).show();
+        final String accScope = accountFilterId;
+        final String accLabel = accountLabelById(accountFilterId);
+        new Thread(() -> {
+            Map<String, List<String>> byAcc = new java.util.LinkedHashMap<>();
+            try {
+                byAcc = engine.listCustomFoldersByAccount(accScope);
+            } catch (Exception ignored) {}
+            final Map<String, List<String>> result = byAcc;
+            ui.post(() -> {
+                if (destroyed || isFinishing()) return;
+                LinearLayout box = vbox();
+                box.setPadding(dp(16), dp(6), dp(16), dp(8));
+                String hint = accScope != null
+                        ? ("当前只看「" + accLabel + "」的文件夹（点顶部【全部账号】可看所有邮箱的文件夹）")
+                        : "邮箱网页版里自建或规则自动分流的文件夹（如「朋友」「工作」）都在这里，点开只读查看，不会自动移动邮件：";
+                TextView h = label(hint, 12, "#475569", false);
+                h.setLineSpacing(dp(3), 1f);
+                box.addView(h);
+
+                int totalFolders = 0;
+                List<org.json.JSONObject> accounts = store.getAccounts();
+                for (org.json.JSONObject a : accounts) {
+                    String id = a.optString("id");
+                    List<String> folders = result.get(id);
+                    if (folders == null || folders.isEmpty()) continue;
+                    if (accScope != null && !accScope.equals(id)) continue;
+                    Engine.JSONObjectAcc acc = Engine.JSONObjectAcc.from(a);
+                    String tag = "QQ".equals(acc.provider) ? "QQ" : "Gmail".equals(acc.provider) ? "Gmail" : "YahooJP".equals(acc.provider) ? "Yahoo" : acc.provider;
+                    TextView accTitle = label("● " + tag + "·" + acc.label(), 12.5f, providerStyle(acc.provider, 0)[0], true);
+                    accTitle.setPadding(0, dp(10), 0, dp(4));
+                    box.addView(accTitle);
+                    for (String fname : folders) {
+                        totalFolders++;
+                        Button fb = button(fname + "  ›", "#1E293B", "#F1F5F9");
+                        fb.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                        fb.setPadding(dp(14), 0, dp(10), 0);
+                        final String chosen = fname;
+                        fb.setOnClickListener(v -> {
+                            Object tagObj = fb.getTag();
+                            if (tagObj instanceof AlertDialog) ((AlertDialog) tagObj).dismiss();
+                            openCustomFolder(chosen);
+                        });
+                        LinearLayout.LayoutParams flp = lp(ViewGroup.LayoutParams.MATCH_PARENT, sh(44));
+                        flp.setMargins(0, 0, 0, dp(5));
+                        box.addView(fb, flp);
+                    }
+                }
+                if (totalFolders == 0) {
+                    TextView empty = label("当前范围内没有找到自定义文件夹。", 13, "#64748B", false);
+                    empty.setPadding(0, dp(18), 0, dp(10));
+                    box.addView(empty);
+                }
+                ScrollView sv = new ScrollView(this);
+                sv.addView(box);
+                AlertDialog folderDlg = new AlertDialog.Builder(this)
+                        .setTitle("自定义文件夹")
+                        .setView(sv)
+                        .setNegativeButton("关闭", null)
+                        .show();
+                // 给弹窗内每个文件夹按钮绑定所在弹窗引用，点中即关弹窗
+                for (int idx = 0; idx < box.getChildCount(); idx++) {
+                    android.view.View child = box.getChildAt(idx);
+                    if (child instanceof Button) child.setTag(folderDlg);
+                }
+            });
+        }, "MG-List-Custom-Folders").start();
+    }
+
+    private void openCustomFolder(String folderName) {
+        if (folderName == null || folderName.trim().isEmpty()) return;
+        customFolder = folderName;
+        customFolderItems = new ArrayList<>();
+        customLoading = true;
+        customReqToken++;
+        checkedKeys.clear();
+        selectedKey = null;
+        if (btnFolder != null) btnFolder.setText("返回四箱");
+        String[] allowed = new String[]{Store.CAT_WHITE, Store.CAT_BLACK, Store.CAT_CODE};
+        for (Button b : actionButtons.values()) b.setVisibility(View.GONE);
+        for (String c : allowed) actionButtons.get(c).setVisibility(View.VISIBLE);
+        renderList();
+        final String targetFolder = folderName;
+        new Thread(() -> engine.loadCustomFolder(targetFolder, accountFilterId), "MG-Custom-Folder").start();
+        Toast.makeText(this, "正在读取文件夹【" + folderName + "】…", Toast.LENGTH_SHORT).show();
     }
 
     private void showLogDialog() {
@@ -491,26 +614,48 @@ public class MainActivity extends Activity {
         return new String[]{fg, bgs[shade % 3]};
     }
 
+    private android.graphics.drawable.GradientDrawable chipBg(String bg, String stroke) {
+        android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
+        g.setColor(Color.parseColor(bg));
+        g.setCornerRadius(dp(14));
+        if (stroke != null) g.setStroke(dp(2), Color.parseColor(stroke));
+        return g;
+    }
+
     private void refreshAccountStrip() {
         if (accountStrip == null || statusText == null) return;
         accountStrip.removeAllViews();
         List<org.json.JSONObject> accounts = store.getAccounts();
+
+        boolean allSel = accountFilterId == null;
+        TextView allChip = label("全部账号", 11.5f, allSel ? "#FFFFFF" : "#1D4ED8", true);
+        allChip.setGravity(Gravity.CENTER);
+        allChip.setPadding(dp(12), 0, dp(12), 0);
+        allChip.setBackground(chipBg(allSel ? "#2563EB" : "#E8F0FE", allSel ? "#1D4ED8" : null));
+        allChip.setOnClickListener(v -> setAccountFilter(null));
+        LinearLayout.LayoutParams allLp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, sh(30));
+        allLp.setMarginEnd(dp(8));
+        accountStrip.addView(allChip, allLp);
+
         for (org.json.JSONObject a : accounts) {
             Engine.JSONObjectAcc acc = Engine.JSONObjectAcc.from(a);
             int shade = Store.shadeIndex(accounts, acc.id);
             String[] st = providerStyle(acc.provider, shade);
+            final boolean sel = acc.id.equals(accountFilterId);
             LinearLayout chip = hbox();
-            chip.setBackground(roundBg(st[1], 14));
+            chip.setBackground(chipBg(sel ? st[1] : "#FFFFFF", sel ? st[0] : "#E2E8F0"));
             chip.setGravity(Gravity.CENTER_VERTICAL);
+            chip.setAlpha(acc.enabled || sel ? 1f : 0.7f);
             chip.setPadding(dp(10), 0, dp(4), 0);
-            TextView name = label("● " + acc.label() + " " + (acc.enabled ? "在线" : "停用"), 11.5f, st[0], true);
+            TextView name = label((sel ? "▶ " : "● ") + acc.label() + " " + (acc.enabled ? "在线" : "停用"), 11.5f, st[0], true);
             name.setSingleLine(true);
             chip.addView(name);
+            chip.setOnClickListener(v -> setAccountFilter(acc.id));
             if (acc.enabled) {
                 TextView re = label("重连", 10.5f, "#1D4ED8", true);
                 re.setGravity(Gravity.CENTER);
                 re.setPadding(dp(8), 0, dp(8), 0);
-                re.setBackground(roundBg("#FFFFFF", 10));
+                re.setBackground(roundBg("#F1F5F9", 10));
                 re.setOnClickListener(v -> runTask(() -> engine.rescanAccount(acc.id)));
                 LinearLayout.LayoutParams reLp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, sh(24));
                 reLp.setMarginStart(dp(8));
@@ -523,17 +668,53 @@ public class MainActivity extends Activity {
         updateStatusLine();
     }
 
+    private String accountLabelById(String id) {
+        if (id == null) return "全部账号";
+        for (org.json.JSONObject a : store.getAccounts()) {
+            if (id.equals(a.optString("id"))) {
+                String alias = a.optString("alias", "").trim();
+                String user = a.optString("username", "").trim();
+                String prov = a.optString("provider", "");
+                String tag = "QQ".equals(prov) ? "QQ" : "Gmail".equals(prov) ? "Gmail" : "YahooJP".equals(prov) ? "Yahoo" : prov;
+                return alias.isEmpty() ? (tag + "·" + user) : (tag + "·" + alias);
+            }
+        }
+        return id;
+    }
+
     private void updateStatusLine() {
         if (statusText == null) return;
         int total = store.getAccounts().size();
-        String base = total == 0 ? "尚未添加账号，点左上角「账号」添加" : ("已配置 " + total + " 个邮箱账号 · 点邮件看全文");
+        String base = total == 0 ? "尚未添加账号，点左上角「账号」添加"
+                : ("点账号胶囊只看该邮箱 · 当前：" + accountLabelById(accountFilterId) + "（点【全部账号】看全部）");
         statusText.setText(lastLogMsg == null ? base : (base + " | " + lastLogMsg));
     }
 
+    private void setAccountFilter(String accId) {
+        accountFilterId = accId;
+        checkedKeys.clear();
+        selectedKey = null;
+        refreshAccountStrip();
+        refreshTabs();
+        if (customFolder != null) {
+            customLoading = true;
+            customReqToken++;
+            renderList();
+            new Thread(() -> engine.loadCustomFolder(customFolder, accountFilterId), "MG-Custom-Folder").start();
+        } else {
+            renderList();
+        }
+        Toast.makeText(this, accId == null ? "已切换为：全部账号" : ("只看：" + accountLabelById(accId)), Toast.LENGTH_SHORT).show();
+    }
+
     private void switchPanel(int idx) {
+        customFolder = null;
+        customLoading = false;
+        customReqToken++;
         currentPanel = idx;
         checkedKeys.clear();
         selectedKey = null;
+        if (btnFolder != null) btnFolder.setText("自定义文件夹");
         String panel = Store.PANELS[idx];
         for (int i = 0; i < 4; i++) {
             boolean sel = i == idx;
@@ -558,20 +739,37 @@ public class MainActivity extends Activity {
         }
     }
 
+    private List<Engine.MailItem> filterByAccount(List<Engine.MailItem> src) {
+        if (accountFilterId == null) return new ArrayList<>(src);
+        List<Engine.MailItem> out = new ArrayList<>();
+        for (Engine.MailItem it : src) if (accountFilterId.equals(it.accountId)) out.add(it);
+        return out;
+    }
+
     private List<Engine.MailItem> currentItems() {
-        return panels.getOrDefault(Store.PANELS[currentPanel], new ArrayList<>());
+        if (customFolder != null) return filterByAccount(customFolderItems);
+        return filterByAccount(panels.getOrDefault(Store.PANELS[currentPanel], new ArrayList<>()));
     }
 
     private void refreshTabs() {
         for (int i = 0; i < 4; i++) {
-            List<Engine.MailItem> list = panels.getOrDefault(Store.PANELS[i], new ArrayList<>());
+            List<Engine.MailItem> list = filterByAccount(panels.getOrDefault(Store.PANELS[i], new ArrayList<>()));
             tabButtons[i].setText(shortTabName(i) + " " + list.size());
         }
     }
 
     private void renderList() {
         List<Engine.MailItem> list = currentItems();
-        panelCount.setText(list.size() + " 封");
+        panelCount.setText(customFolder != null && customLoading ? "读取中…" : (list.size() + " 封"));
+        if (customFolder != null) {
+            panelTitle.setText(customFolder);
+            for (int i = 0; i < 4; i++) {
+                tabButtons[i].setBackground(roundBg("#F3F4F6", 7));
+                tabButtons[i].setTextColor(Color.parseColor("#4B5563"));
+                tabButtons[i].setTypeface(null, Typeface.NORMAL);
+            }
+        }
+        btnClear.setVisibility(customFolder != null ? View.GONE : ((currentPanel == 0 || currentPanel == 2) ? View.VISIBLE : View.GONE));
         btnSelectAll.setText(checkedKeys.size() == list.size() && !list.isEmpty() ? "取消全选" : "全选");
         btnClear.setEnabled(!busy);
         btnClear.setAlpha(busy ? 0.5f : 1f);
@@ -1099,6 +1297,7 @@ public class MainActivity extends Activity {
                 .setNegativeButton("取消", null)
                 .setPositiveButton("确定", (d, w) -> runTask(() -> {
                     boolean ok = engine.manualAction(it, category);
+                    if (ok && customFolder != null) engine.loadCustomFolder(customFolder, accountFilterId);
                     if (ok) runOnUiThread(() -> Toast.makeText(this, "已加入" + Classifier.categoryName(category), Toast.LENGTH_SHORT).show());
                 }))
                 .show();
