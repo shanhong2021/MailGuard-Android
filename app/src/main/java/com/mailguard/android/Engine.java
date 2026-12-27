@@ -3,8 +3,11 @@ package com.mailguard.android;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.Locale;
 
 /** 多账号扫描、面板加载、人工分类、批量清除。所有网络操作在后台线程执行。 */
@@ -17,6 +20,7 @@ public class Engine {
         void onBusy(boolean busy);
         default void onCustomFolder(String folderName, List<MailItem> items) {}
         default void onNewArrivals(List<MailItem> items) {}
+        default void onCheckedNoNew() {}
     }
 
     public static class MailItem {
@@ -115,36 +119,73 @@ public class Engine {
     }
 
     public void syncAllAndLoad() {
+        Set<String> baselineBefore = new HashSet<>(baselineDone);
+        Map<String, MailItem> arrivalsMap = new LinkedHashMap<>();
+        Set<String> roundNewSigs = new HashSet<>();
+
         List<JSONObjectAcc> accounts = enabledAccounts();
-        List<MailItem> arrivals = new ArrayList<>();
         int total = Math.max(1, accounts.size());
         for (int i = 0; i < accounts.size(); i++) {
             JSONObjectAcc acc = accounts.get(i);
             listener.onProgress(i + 1, total, "正在同步 " + acc.label() + " …");
-            scanAccountInternal(acc, arrivals);
+            scanAccountInternal(acc, arrivalsMap, roundNewSigs);
         }
-        loadPanels();
+        loadPanelsInternal(arrivalsMap, roundNewSigs, baselineBefore);
         listener.onProgress(total, total, "同步完成");
-        if (!arrivals.isEmpty()) listener.onNewArrivals(arrivals);
+        deliverArrivals(arrivalsMap);
     }
 
     public void rescanAccount(String id) {
+        Set<String> baselineBefore = new HashSet<>(baselineDone);
+        Map<String, MailItem> arrivalsMap = new LinkedHashMap<>();
+        Set<String> roundNewSigs = new HashSet<>();
         org.json.JSONObject o = store.getAccount(id);
         if (o == null) return;
         JSONObjectAcc acc = JSONObjectAcc.from(o);
-        List<MailItem> arrivals = new ArrayList<>();
         listener.onProgress(1, 1, "正在重连 " + acc.label() + " …");
-        scanAccountInternal(acc, arrivals);
-        loadPanels();
+        scanAccountInternal(acc, arrivalsMap, roundNewSigs);
+        loadPanelsInternal(arrivalsMap, roundNewSigs, baselineBefore);
         listener.onProgress(1, 1, acc.label() + " 重连完成");
-        if (!arrivals.isEmpty()) listener.onNewArrivals(arrivals);
+        deliverArrivals(arrivalsMap);
     }
 
     public void scanAccount(JSONObjectAcc acc) {
-        scanAccountInternal(acc, null);
+        scanAccountInternal(acc, null, null);
     }
 
-    private void scanAccountInternal(JSONObjectAcc acc, List<MailItem> arrivalsOut) {
+    private static String sigOf(String accId, String sender, String subject, String date) {
+        return accId + "|" + Store.norm(sender == null ? "" : sender) + "|"
+                + (subject == null ? "" : subject) + "|" + (date == null ? "" : date);
+    }
+
+    static String sigOf(MailItem it) {
+        return sigOf(it.accountId, it.sender, it.subject, it.date);
+    }
+
+    private void deliverArrivals(Map<String, MailItem> arrivalsMap) {
+        store.setInt("last_check_ms_low", (int) (System.currentTimeMillis() % 1000000000L));
+        if (arrivalsMap.isEmpty()) {
+            listener.onCheckedNoNew();
+            return;
+        }
+        // 只提醒码/白/灰三箱，黑名单（垃圾箱）永不提醒
+        List<MailItem> list = new ArrayList<>();
+        int scope = store.getInt("notify_scope_v2", 0); // 0=除黑名单外全部（默认），1=仅白名单+码箱
+        for (MailItem it : arrivalsMap.values()) {
+            if (Store.PANELS[3].equals(it.panel)) continue;
+            if (scope == 1 && !(Store.PANELS[1].equals(it.panel) || Store.PANELS[0].equals(it.panel))) continue;
+            list.add(it);
+        }
+        if (!list.isEmpty()) listener.onNewArrivals(list);
+    }
+
+    private static class CandArrival {
+        String sig;
+        MailItem item;
+        CandArrival(String sig, MailItem item) { this.sig = sig; this.item = item; }
+    }
+
+    private void scanAccountInternal(JSONObjectAcc acc, Map<String, MailItem> arrivalsMap, Set<String> roundNewSigs) {
         String label = acc.label();
         Map<String, String> rules = store.getRules();
         try (ImapClient client = connect(acc)) {
@@ -165,45 +206,70 @@ public class Engine {
             if (!candidates.isEmpty()) {
                 listener.onLog("info", label, "发现 " + candidates.size() + " 封待处理收件箱邮件");
             }
-            // 每个账号本次启动的第一次扫描视为历史基线，不对存量邮件响铃
             boolean isBaseline = !baselineDone.contains(acc.id);
             baselineDone.add(acc.id);
             int shade = Store.shadeIndex(store.getAccounts(), acc.id);
-            int scope = store.getInt("notify_scope", 1); // 默认 1=只提醒白名单+码箱，0=除黑名单外全部
+            List<CandArrival> cands = new ArrayList<>();
 
             for (String uid : candidates) {
                 ImapClient.Mail mail = client.fetchMail(uid);
                 if (mail == null) continue;
                 Classifier.Result res = Classifier.classify(mail, rules);
-                if (Store.CAT_WHITE.equals(res.category)) {
+                String cat = res.category;
+                String destFolder = "INBOX";
+                String panel = Store.PANELS[1];
+                if (Store.CAT_WHITE.equals(cat)) {
                     store.markUidProcessed(acc.id, "INBOX", uid);
                     listener.onLog("info", label, "留在收件箱（白箱）｜" + mail.sender + "｜" + mail.subject + "｜" + res.reason);
-                    if (!isBaseline && arrivalsOut != null) addArrival(arrivalsOut, acc, shade, mail, Store.CAT_WHITE, "INBOX", Store.PANELS[1], uid, scope);
-                    continue;
-                }
-                String dest = destFor(client, res.category, acc.provider);
-                if (dest == null) {
-                    listener.onLog("error", label, "未找到原生垃圾箱，未移动邮件｜" + mail.sender);
-                    continue;
-                }
-                try {
-                    client.moveUid(uid, dest);
-                } catch (IOException e) {
-                    listener.onStatus(acc.id, "offline");
-                    listener.onLog("error", label, "移动邮件失败，未移动邮件且未修改名单：" + e.getMessage());
-                    return;
-                }
-                store.markUidProcessed(acc.id, "INBOX", uid);
-                String destName = Store.CAT_CODE.equals(res.category) ? "码箱"
-                        : Store.CAT_GREY.equals(res.category) ? "灰箱" : client.junkDisplayName(dest);
-                listener.onLog("info", label, "自动归类 → " + destName + "｜" + mail.sender + "｜" + mail.subject + "｜" + res.reason);
-                if (!isBaseline && arrivalsOut != null) {
-                    if (Store.CAT_CODE.equals(res.category)) {
-                        addArrival(arrivalsOut, acc, shade, mail, res.category, Store.FOLDER_CODE, Store.PANELS[0], uid, scope);
-                    } else if (Store.CAT_GREY.equals(res.category)) {
-                        addArrival(arrivalsOut, acc, shade, mail, res.category, Store.FOLDER_GREY, Store.PANELS[2], uid, scope);
+                } else {
+                    String dest = destFor(client, cat, acc.provider);
+                    if (dest == null) {
+                        listener.onLog("error", label, "未找到原生垃圾箱，未移动邮件｜" + mail.sender);
+                        continue;
                     }
-                    // 黑名单进垃圾箱，不提醒
+                    try {
+                        client.moveUid(uid, dest);
+                    } catch (IOException e) {
+                        listener.onStatus(acc.id, "offline");
+                        listener.onLog("error", label, "移动邮件失败，未移动邮件且未修改名单：" + e.getMessage());
+                        return;
+                    }
+                    store.markUidProcessed(acc.id, "INBOX", uid);
+                    String destName = Store.CAT_CODE.equals(cat) ? "码箱"
+                            : Store.CAT_GREY.equals(cat) ? "灰箱" : client.junkDisplayName(dest);
+                    listener.onLog("info", label, "自动归类 → " + destName + "｜" + mail.sender + "｜" + mail.subject + "｜" + res.reason);
+                    if (Store.CAT_CODE.equals(cat)) { destFolder = Store.FOLDER_CODE; panel = Store.PANELS[0]; }
+                    else if (Store.CAT_GREY.equals(cat)) { destFolder = Store.FOLDER_GREY; panel = Store.PANELS[2]; }
+                    else continue; // 黑名单进垃圾箱，不提醒也不计入新邮件数
+                }
+                if (!isBaseline && arrivalsMap != null) {
+                    MailItem it = new MailItem();
+                    it.key = acc.id + "|" + destFolder + "|" + uid;
+                    it.accountId = acc.id;
+                    it.accountLabel = acc.label();
+                    it.provider = acc.provider;
+                    it.shade = shade;
+                    it.panel = panel;
+                    it.folder = destFolder;
+                    it.uid = uid;
+                    it.sender = mail.sender;
+                    it.senderName = mail.senderName;
+                    it.subject = mail.subject;
+                    it.date = mail.date;
+                    it.snippet = mail.snippet;
+                    cands.add(new CandArrival(sigOf(acc.id, mail.sender, mail.subject, mail.date), it));
+                }
+            }
+
+            if (!cands.isEmpty() && arrivalsMap != null) {
+                List<String> sigs = new ArrayList<>();
+                for (CandArrival c : cands) sigs.add(c.sig);
+                Set<String> fresh = store.filterNewSigs(acc.id, sigs);
+                for (CandArrival c : cands) {
+                    if (fresh.contains(c.sig)) {
+                        arrivalsMap.put(c.sig, c.item);
+                        roundNewSigs.add(c.sig);
+                    }
                 }
             }
         } catch (IOException e) {
@@ -215,28 +281,11 @@ public class Engine {
         }
     }
 
-    private void addArrival(List<MailItem> out, JSONObjectAcc acc, int shade, ImapClient.Mail mail,
-                            String cat, String folder, String panel, String uid, int scope) {
-        if (Store.CAT_BLACK.equals(cat)) return;
-        if (scope == 1 && !(Store.CAT_WHITE.equals(cat) || Store.CAT_CODE.equals(cat))) return;
-        MailItem it = new MailItem();
-        it.key = acc.id + "|" + folder + "|" + uid;
-        it.accountId = acc.id;
-        it.accountLabel = acc.label();
-        it.provider = acc.provider;
-        it.shade = shade;
-        it.panel = panel;
-        it.folder = folder;
-        it.uid = uid;
-        it.sender = mail.sender;
-        it.senderName = mail.senderName;
-        it.subject = mail.subject;
-        it.date = mail.date;
-        it.snippet = mail.snippet;
-        out.add(it);
+    public void loadPanels() {
+        loadPanelsInternal(null, null, null);
     }
 
-    public void loadPanels() {
+    private void loadPanelsInternal(Map<String, MailItem> arrivalsMap, Set<String> roundNewSigs, Set<String> baselineBefore) {
         List<JSONObjectAcc> accounts = enabledAccounts();
         Map<String, List<MailItem>> result = new HashMap<>();
         for (String p : Store.PANELS) result.put(p, new ArrayList<>());
@@ -267,6 +316,31 @@ public class Engine {
             } catch (Exception e) {
                 listener.onStatus(acc.id, "offline");
                 listener.onLog("error", acc.label(), "读取邮件异常：" + e.getMessage());
+            }
+        }
+        // 码/白/灰三箱指纹核对：覆盖「邮件刚到就被电脑端从收件箱搬走」的情况
+        if (arrivalsMap != null && roundNewSigs != null) {
+            Map<String, List<String>> byAcc = new LinkedHashMap<>();
+            Map<String, MailItem> itemBySig = new LinkedHashMap<>();
+            for (String p : new String[]{Store.PANELS[0], Store.PANELS[1], Store.PANELS[2]}) {
+                for (MailItem it : result.getOrDefault(p, new ArrayList<MailItem>())) {
+                    String sig = sigOf(it);
+                    byAcc.computeIfAbsent(it.accountId, k -> new ArrayList<>()).add(sig);
+                    itemBySig.put(sig, it);
+                }
+            }
+            for (Map.Entry<String, List<String>> e : byAcc.entrySet()) {
+                Set<String> fresh = store.filterNewSigs(e.getKey(), e.getValue());
+                boolean baseDone = baselineBefore != null && baselineBefore.contains(e.getKey());
+                for (String sig : e.getValue()) {
+                    if (roundNewSigs.contains(sig)) {
+                        // 已被收件箱扫描捕获，用列表里真实的目标文件夹 UID 覆盖，保证点开能读全文
+                        arrivalsMap.put(sig, itemBySig.get(sig));
+                    } else if (baseDone && fresh.contains(sig)) {
+                        // 首次基线后才出现在三箱里的未见邮件（例如被电脑端先行移动过来的）
+                        arrivalsMap.put(sig, itemBySig.get(sig));
+                    }
+                }
             }
         }
         listener.onPanels(result);

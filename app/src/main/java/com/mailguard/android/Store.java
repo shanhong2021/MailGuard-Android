@@ -339,4 +339,72 @@ public class Store {
             }
         }
     }
+
+    // ---------- 新邮件去重指纹与最近新邮件记录 ----------
+    private JSONObject seenSigsObj = null;
+    private final Map<String, java.util.LinkedHashSet<String>> seenSigCache = new HashMap<>();
+
+    private void ensureSeenSigsLoaded() {
+        if (seenSigsObj != null) return;
+        seenSigsObj = read("seen_sigs.json", "{\"accounts\":{}}");
+        try {
+            JSONObject accs = seenSigsObj.optJSONObject("accounts");
+            if (accs != null) {
+                Iterator<String> it = accs.keys();
+                while (it.hasNext()) {
+                    String accId = it.next();
+                    JSONArray arr = accs.optJSONArray(accId);
+                    java.util.LinkedHashSet<String> set = new java.util.LinkedHashSet<>();
+                    if (arr != null) for (int i = 0; i < arr.length(); i++) set.add(arr.optString(i));
+                    seenSigCache.put(accId, set);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 批量筛选出首次出现的邮件指纹并落盘；已见过的不会重复返回。 */
+    public java.util.Set<String> filterNewSigs(String accountId, java.util.Collection<String> sigs) {
+        java.util.Set<String> fresh = new java.util.LinkedHashSet<>();
+        synchronized (lock) {
+            ensureSeenSigsLoaded();
+            java.util.LinkedHashSet<String> set = seenSigCache.get(accountId);
+            if (set == null) { set = new java.util.LinkedHashSet<>(); seenSigCache.put(accountId, set); }
+            for (String sig : sigs) {
+                if (sig != null && !sig.isEmpty() && set.add(sig)) fresh.add(sig);
+            }
+            while (set.size() > 2000) {
+                Iterator<String> it = set.iterator();
+                it.next();
+                it.remove();
+            }
+            if (!fresh.isEmpty()) {
+                try {
+                    JSONObject accObj = new JSONObject();
+                    for (Map.Entry<String, java.util.LinkedHashSet<String>> e : seenSigCache.entrySet()) {
+                        accObj.put(e.getKey(), new JSONArray(new ArrayList<>(e.getValue())));
+                    }
+                    seenSigsObj = new JSONObject().put("accounts", accObj);
+                    write("seen_sigs.json", seenSigsObj);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return fresh;
+    }
+
+    public JSONArray getRecentNewItems() {
+        synchronized (lock) {
+            return read("recent_new.json", "{\"items\":[]}").optJSONArray("items");
+        }
+    }
+
+    public void saveRecentNewItems(JSONArray items) {
+        synchronized (lock) {
+            try {
+                write("recent_new.json", new JSONObject().put("items", items));
+            } catch (Exception ignored) {
+            }
+        }
+    }
 }
